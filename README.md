@@ -28,15 +28,25 @@ Prerequisites on the machine:
 
 ### Create the credential files
 
-Paste the value when prompted, then press **Ctrl-D**. The `cat`+`chmod` form keeps the
-secret out of shell history; `echo 'TOKEN' > file` does not.
+Run the block for your shell. Each prompt names the secret it wants; input is **not
+echoed** and never enters shell history. A `saved N bytes` line confirms each write — `0
+bytes` means the paste did not register.
 
 **bash / zsh**
 
 ```bash
 mkdir -p ~/.config/vastai ~/.config/flint && chmod 700 ~/.config/vastai ~/.config/flint
-cat > ~/.config/vastai/vast_api_key && chmod 600 ~/.config/vastai/vast_api_key
-cat > ~/.config/flint/hf_token && chmod 600 ~/.config/flint/hf_token
+
+IFS= read -rsp 'Paste your vast.ai API key (input hidden), then Enter: ' VK; echo
+printf '%s' "$VK" > ~/.config/vastai/vast_api_key && chmod 600 ~/.config/vastai/vast_api_key
+echo "  saved $(wc -c < ~/.config/vastai/vast_api_key) bytes -> ~/.config/vastai/vast_api_key"
+unset VK
+
+IFS= read -rsp 'Paste your Hugging Face token (input hidden), then Enter: ' HF; echo
+printf '%s' "$HF" > ~/.config/flint/hf_token && chmod 600 ~/.config/flint/hf_token
+echo "  saved $(wc -c < ~/.config/flint/hf_token) bytes -> ~/.config/flint/hf_token"
+unset HF
+
 ssh-keygen -t ed25519 -C vast-subagent -f ~/.ssh/id_ed25519 -N ''
 ```
 
@@ -44,16 +54,25 @@ ssh-keygen -t ed25519 -C vast-subagent -f ~/.ssh/id_ed25519 -N ''
 
 ```fish
 mkdir -p ~/.config/vastai ~/.config/flint; and chmod 700 ~/.config/vastai ~/.config/flint
-cat > ~/.config/vastai/vast_api_key; and chmod 600 ~/.config/vastai/vast_api_key
-cat > ~/.config/flint/hf_token; and chmod 600 ~/.config/flint/hf_token
+
+read -s -P 'Paste your vast.ai API key (input hidden), then Enter: ' VK; echo
+printf '%s' "$VK" > ~/.config/vastai/vast_api_key; and chmod 600 ~/.config/vastai/vast_api_key
+echo "  saved "(wc -c < ~/.config/vastai/vast_api_key)" bytes -> ~/.config/vastai/vast_api_key"
+set -e VK
+
+read -s -P 'Paste your Hugging Face token (input hidden), then Enter: ' HF; echo
+printf '%s' "$HF" > ~/.config/flint/hf_token; and chmod 600 ~/.config/flint/hf_token
+echo "  saved "(wc -c < ~/.config/flint/hf_token)" bytes -> ~/.config/flint/hf_token"
+set -e HF
+
 ssh-keygen -t ed25519 -C vast-subagent -f ~/.ssh/id_ed25519 -N ''
 ```
 
-Check they exist and are locked down, without printing the values:
+Then confirm both are accepted, without printing either value:
 
 ```bash
-test -s ~/.config/vastai/vast_api_key && test -s ~/.config/flint/hf_token \
-  && ls -l ~/.config/vastai/vast_api_key ~/.config/flint/hf_token
+sh -c 'vastai show instances --raw >/dev/null && echo "vast.ai key: accepted"'
+sh -c 'test "$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $(cat "$HOME/.config/flint/hf_token")" https://huggingface.co/api/whoami-v2)" = 200 && echo "HF token: accepted"'
 ```
 
 The plugin only ever reads these paths; it never puts the values in a prompt, a tool
