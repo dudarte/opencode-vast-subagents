@@ -98,14 +98,16 @@ existing `~/.config/opencode/skills/vast-llm` install).
 
 ## What it does
 
-- Registers five deterministic lifecycle tools:
+- Registers six deterministic lifecycle tools:
   - `vast_rent` — **starts** provisioning (create → ssh → download → serve; the image
     already contains llama-server) and returns immediately with a job handle. Poll
     `vast_status`. It does not block, on purpose: a multi-minute provision inside a tool
     call gets the call aborted by timeouts, and the aborted process takes its cleanup
     path with it — orphaning a billing instance. Fire-and-forget plus a persisted phase
     is what makes that recoverable.
-  - `vast_status` — `{phase, instance_id, base_url, cost_per_hour, uptime_min, error}`.
+  - `vast_status` — `{phase, job_alive, instance_id, base_url, cost_per_hour, uptime_min, error, hint}`.
+  - `vast_wait` — bounded wait (≤120 s) for provisioning. Replaces shell `sleep`/`ssh`
+    polling; call it again if it returns `ready: false`.
   - `vast_pause` — stop instance, kill tunnel, remove provider.
   - `vast_resume` — start, wait SSH, relaunch llama-server + tunnel, re-register provider.
   - `vast_delete` — destroy instance, kill tunnel, remove provider, clear state.

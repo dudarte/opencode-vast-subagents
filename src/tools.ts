@@ -28,6 +28,7 @@ import {
   setupModel,
   type Offer,
 } from "./provision";
+import { spawnText } from "./vast";
 import { startTunnel, stopTunnel, waitForModels, type Tunnel } from "./tunnel";
 import { existsSync } from "node:fs";
 import {
@@ -104,6 +105,27 @@ function parseInstance(raw: string): {
   }
 }
 
+async function canSsh(host: string, port: string, key: string): Promise<boolean> {
+  const res = await spawnText([
+    "ssh",
+    "-i",
+    key,
+    "-p",
+    port,
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "StrictHostKeyChecking=no",
+    "-o",
+    "UserKnownHostsFile=/dev/null",
+    "-o",
+    "ConnectTimeout=8",
+    `root@${host}`,
+    "echo ok",
+  ]);
+  return res.code === 0;
+}
+
 async function instanceInfo(id: string) {
   const res = await vast(["show", "instance", id, "--raw"]);
   return res.code === 0 ? parseInstance(res.stdout) : {};
@@ -175,6 +197,98 @@ function resolveSshKey(explicit?: string): string {
   );
 }
 
+/**
+ * Bring an existing instance from "has a disk" to "serves the model". Idempotent: the
+ * weight download and the serve step both check what is already on the box, so this is
+ * the same code path for a resume, for a recovery after a server restart, and for an
+ * adopted orphan. No step destroys the instance on a transient failure.
+ */
+async function serveOnInstance(
+  ctx: Plugin.Context,
+  o: {
+    instanceId: string;
+    sshKey: string;
+    flavour: (typeof PROFILES)[Flavour];
+    restart: boolean;
+  },
+): Promise<void> {
+  let host: string | undefined;
+  let port: string | undefined;
+  let dph: number | undefined;
+
+  if (o.restart) {
+    await vast(["start", "instance", o.instanceId]);
+    const info = await waitForInstance(o.instanceId);
+    host = info.host;
+    port = info.port;
+    dph = info.dph;
+  } else {
+    const live = await instanceInfo(o.instanceId);
+    host = live.host;
+    port = live.port;
+    dph = live.dph;
+  }
+
+  if (!host || !port) throw new Error(`instance ${o.instanceId} has no SSH endpoint`);
+
+  await patchState(ctx, {
+    phase: "building",
+    instance_id: o.instanceId,
+    ssh_host: host,
+    ssh_port: port,
+    ssh_key: o.sshKey,
+    error: null,
+  });
+
+  await setupModel({
+    modelRepo: o.flavour.modelRepo,
+    ggufFile: o.flavour.ggufFile,
+    modelDir: o.flavour.modelDir,
+    ctx: o.flavour.ctx,
+    sshKey: o.sshKey,
+  });
+
+  if (cancelled) throw new Error("cancelled");
+  await patchState(ctx, { phase: "serving" });
+
+  if (tunnel) stopTunnel(tunnel);
+  tunnel = startTunnel({ host, port, key: o.sshKey });
+  if (!(await waitForModels(8080, 180_000))) {
+    throw new Error("llama-server did not answer through the tunnel");
+  }
+
+  await patchState(ctx, {
+    phase: "running",
+    base_url: DEFAULT_BASE_URL,
+    started_at: Date.now(),
+    cost_per_hour: dph ?? getState().cost_per_hour,
+    error: null,
+  });
+  await enableProvider();
+}
+
+/**
+ * Run work in the background while keeping `job` set, so vast_status can distinguish
+ * "still working" from "the job died with the server process". A failure stops the GPU
+ * meter but keeps the disk, so the weights are not paid for twice.
+ */
+function startJob(ctx: Plugin.Context, label: string, work: () => Promise<void>): void {
+  job = work()
+    .catch(async (err) => {
+      if (tunnel) {
+        stopTunnel(tunnel);
+        tunnel = undefined;
+      }
+      const msg = redact(err instanceof Error ? err.message : String(err));
+      const id = getState().instance_id;
+      await patchState(ctx, { phase: "failed", error: `${label} failed: ${msg}` });
+      if (id) await vast(["stop", "instance", id]);
+    })
+    .finally(() => {
+      job = undefined;
+    });
+}
+
 async function ensureSecrets(): Promise<void> {
   const missing: string[] = [];
   if (!(await secretPresent(DEFAULT_VAST_KEY_FILE))) missing.push("vast.ai key");
@@ -238,112 +352,125 @@ export type RentOptions = {
 export async function runRent(opts: RentOptions = {}): Promise<Record<string, unknown>> {
   const ctx = needContext();
   const state = getState();
+  const flavour = PROFILES[opts.profile ?? "flint"];
+  const label = flavour.label;
 
-  if (state.phase === "running" && state.instance_id) {
-    if (await waitForModels(8080, 2000)) {
-      return {
-        status: "already_running",
-        instance_id: state.instance_id,
-        base_url: state.base_url,
-        model: "flint/flint",
-        cost_per_hour: state.cost_per_hour,
-      };
-    }
+  if (state.phase === "running" && state.instance_id && (await waitForModels(8080, 2000))) {
+    return {
+      status: "already_running",
+      instance_id: state.instance_id,
+      base_url: state.base_url,
+      model: "flint/flint",
+      cost_per_hour: state.cost_per_hour,
+    };
   }
 
-  if (job || (busy(state) && !isStale(state))) {
+  if (job) {
     return {
       status: "in_progress",
       phase: getState().phase,
       instance_id: getState().instance_id,
-      note: "provisioning already under way; poll vast_status",
+      note: "a provisioning job is already running in this process; use vast_wait",
     };
   }
 
   await ensureSecrets();
   await ensureVastCli();
+  // The key that created the instance is the only one that can reach it. After a
+  // restart, the shell that rents may not be the shell that created it.
+  const sshKey = opts.sshKey
+    ? resolveSshKey(opts.sshKey)
+    : (state.ssh_key ?? resolveSshKey());
 
-  const flavour = PROFILES[opts.profile ?? "flint"];
-  const sshKey = resolveSshKey(opts.sshKey);
+  // An instance we already own beats renting, and the saved phase is not authoritative:
+  // after a server restart the job (an in-process promise) is gone while the box is
+  // still billing. Reattach and finish the setup instead of reporting in_progress.
+  if (state.instance_id) {
+    const instanceId = state.instance_id;
+    const live = await instanceInfo(instanceId);
 
-  const label = flavour.label;
-
-  // Reuse before renting. A paused instance already holds the 23 GB of weights on disk,
-  // so resuming is ~2 minutes against a full cold start.
-  if (state.phase === "paused" && state.instance_id) {
-    const live = await instanceInfo(state.instance_id);
-    if (live.label === label) {
+    if (!live.status) {
+      await clearState(ctx); // deleted outside the plugin
+    } else if (live.label && live.label !== label) {
       return {
-        status: "resume_required",
-        phase: "paused",
-        instance_id: state.instance_id,
-        labels: label,
-        note: `a paused ${label} instance already exists; call vast_resume instead of renting a new one`,
+        status: "label_mismatch",
+        instance_id: instanceId,
+        found_label: live.label,
+        expected_label: label,
+        note: `the saved instance does not carry the ${label} label; refusing to rent while it exists. Inspect it with vast_status, then vast_delete.`,
+      };
+    } else {
+      const restart = live.status !== "running";
+      startJob(ctx, restart ? "resume" : "recovery", () =>
+        serveOnInstance(ctx, { instanceId, sshKey, flavour, restart }),
+      );
+      return {
+        status: restart ? "resuming" : "recovering",
+        instance_id: instanceId,
+        live_status: live.status,
+        note: restart
+          ? "starting the stopped instance and relaunching llama-server; wait with vast_wait"
+          : "reattaching to the running instance and finishing setup (the previous job died with the server); wait with vast_wait",
       };
     }
-    return {
-      status: "label_mismatch",
-      instance_id: state.instance_id,
-      found_label: live.label ?? null,
-      expected_label: label,
-      note: `the saved instance does not carry the ${label} label; refusing to rent while it exists. Inspect it with vast_status, then vast_delete.`,
-    };
   }
 
-  // State can be lost across a server restart. If an instance carrying our label is
-  // still alive, adopt it rather than paying for a second one.
-  if (state.phase === "absent" || state.phase === "failed") {
-    const mine = (await listInstances()).find((i) => i.id !== "" && i.label === label);
-    if (mine) {
-      if (mine.status === "running" && mine.host && mine.port) {
-        await patchState(ctx, {
-          ...absentState,
-          phase: "serving",
-          instance_id: mine.id,
-          ssh_host: mine.host,
-          ssh_port: mine.port,
-          cost_per_hour: mine.dph ?? null,
-        });
+  // State lost entirely: adopt an instance carrying our label before paying for another.
+  const mine = (await listInstances()).find((i) => i.id !== "" && i.label === label);
+  if (mine) {
+    const restart = mine.status !== "running";
+    const instanceId = mine.id;
+
+    // Same label, unknown provenance: only adopt it if our key actually opens it.
+    // Otherwise a second machine on this vast account could hijack (or break) it.
+    if (!restart && mine.host && mine.port && !(await canSsh(mine.host, mine.port, sshKey))) {
+      return {
+        status: "untracked_instance",
+        instance_id: instanceId,
+        live_status: mine.status,
+        note: `an instance labelled ${label} exists but this machine's SSH key does not open it (created elsewhere?). Not touching it. Delete it in the vast.ai UI, or rent without label matching.`,
+      };
+    }
+
+    if (!restart) {
+      await patchState(ctx, {
+        ...absentState,
+        phase: "serving",
+        instance_id: instanceId,
+        ssh_host: mine.host ?? null,
+        ssh_port: mine.port ?? null,
+        cost_per_hour: mine.dph ?? null,
+      });
+      if (mine.host && mine.port) {
         if (tunnel) {
           stopTunnel(tunnel);
           tunnel = undefined;
         }
         tunnel = startTunnel({ host: mine.host, port: mine.port, key: sshKey });
-        if (await waitForModels(8080, 60_000)) {
+        if (await waitForModels(8080, 8000)) {
           await patchState(ctx, { phase: "running", started_at: Date.now(), error: null });
           await enableProvider();
           return {
             status: "adopted_running",
-            instance_id: mine.id,
+            instance_id: instanceId,
             base_url: DEFAULT_BASE_URL,
-            note: "adopted an existing instance with the same label instead of renting a new one",
+            note: "adopted an existing instance with the same label instead of renting",
           };
         }
-        await patchState(ctx, {
-          phase: "paused",
-          error: "existing instance is running but its server did not answer",
-        });
-        return {
-          status: "resume_required",
-          instance_id: mine.id,
-          note: "adopted the instance but llama-server is not answering; call vast_resume to relaunch it",
-        };
+        stopTunnel(tunnel);
+        tunnel = undefined;
       }
-
-      await patchState(ctx, {
-        ...absentState,
-        phase: "paused",
-        instance_id: mine.id,
-        ssh_host: mine.host ?? null,
-        ssh_port: mine.port ?? null,
-        cost_per_hour: mine.dph ?? null,
-      });
-      return {
-        status: "resume_required",
-        instance_id: mine.id,
-        note: `found an existing ${label} instance in status "${mine.status ?? "unknown"}"; call vast_resume instead of renting`,
-      };
     }
+
+    startJob(ctx, restart ? "resume" : "recovery", () =>
+      serveOnInstance(ctx, { instanceId, sshKey, flavour, restart }),
+    );
+    return {
+      status: restart ? "resuming" : "recovering",
+      instance_id: instanceId,
+      live_status: mine.status,
+      note: "adopted an existing instance with the same label; wait with vast_wait",
+    };
   }
 
   // Hosts that already failed are skipped: the picker is price-first, so without this
@@ -372,6 +499,7 @@ export async function runRent(opts: RentOptions = {}): Promise<Record<string, un
   await patchState(ctx, {
     ...absentState,
     phase: "provisioning",
+    ssh_key: sshKey,
     error: null,
   });
 
@@ -549,21 +677,51 @@ async function provisionJob(
 export async function runStatus(): Promise<Record<string, unknown>> {
   const state = getState();
   const live = state.instance_id ? await instanceInfo(state.instance_id) : {};
-  const stale = isStale(state);
+  const jobAlive = job !== undefined;
+  const busyNow = busy(state);
+  const lostJob = busyNow && !jobAlive;
+
+  const hint = lostJob
+    ? "the provisioning job is not running in this process (server restart or crash). " +
+      "Call vast_rent: it reattaches to the instance and finishes setup. Do not inspect the box with ssh."
+    : busyNow
+      ? "provisioning; wait with vast_wait (max 120 s per call), not shell sleep"
+      : state.phase === "paused"
+        ? "paused; vast_rent resumes it automatically (or vast_resume)"
+        : undefined;
+
   return {
-    phase: stale ? "failed" : state.phase,
-    stale: stale || undefined,
-    pct_elapsed: undefined,
+    phase: lostJob ? "failed" : state.phase,
+    job_alive: jobAlive,
+    stale: lostJob || isStale(state) || undefined,
     instance_id: state.instance_id,
     base_url: state.base_url,
     cost_per_hour: state.cost_per_hour,
     uptime_min: uptimeMinutes(state),
     live_status: live.status,
     error: state.error,
-    hint: stale
-      ? "no progress for 20 min; the job probably died with a server restart. Call vast_pause then vast_delete."
-      : undefined,
+    hint,
   };
+}
+
+/**
+ * Bounded wait so the agent never needs `sleep` or a shell loop. Capped at 120 s
+ * because a tool call that blocks longer risks being aborted by the harness.
+ */
+export async function runWait(
+  input: { timeoutSec?: number } = {},
+): Promise<Record<string, unknown>> {
+  const requested = Number(input.timeoutSec ?? 90);
+  const budget = Math.min(Math.max(Number.isFinite(requested) ? requested : 90, 1), 120);
+  const deadline = Date.now() + budget * 1000;
+  const terminal = new Set(["running", "paused", "failed", "absent"]);
+
+  while (Date.now() < deadline && !terminal.has(getState().phase)) {
+    await Bun.sleep(2000);
+  }
+
+  const status = await runStatus();
+  return { ...status, waited_sec: budget, ready: getState().phase === "running" };
 }
 
 export async function runPause(): Promise<Record<string, unknown>> {
@@ -594,43 +752,18 @@ export async function runResume(): Promise<Record<string, unknown>> {
   const state = getState();
   if (!state.instance_id) throw new Error("nothing to resume: no instance in state");
 
-  const sshKey = resolveSshKey();
-  const flavour = PROFILES.flint;
   cancelled = false;
-
-  await vast(["start", "instance", state.instance_id]);
-  const info = await waitForInstance(state.instance_id);
-
-  await patchState(ctx, {
-    ssh_host: info.host,
-    ssh_port: info.port,
-    phase: "building",
+  await serveOnInstance(ctx, {
+    instanceId: state.instance_id,
+    sshKey: resolveSshKey(),
+    flavour: PROFILES.flint,
+    restart: true,
   });
-
-  await setupModel({
-    modelRepo: flavour.modelRepo,
-    ggufFile: flavour.ggufFile,
-    modelDir: flavour.modelDir,
-    ctx: flavour.ctx,
-    sshKey,
-  });
-
-  if (cancelled) throw new Error("cancelled");
-  await patchState(ctx, { phase: "serving" });
-
-  if (tunnel) stopTunnel(tunnel);
-  tunnel = startTunnel({ host: info.host, port: info.port, key: sshKey });
-  if (!(await waitForModels(8080, 180_000))) {
-    throw new Error("llama-server did not answer after resume");
-  }
-
-  await patchState(ctx, {
-    phase: "running",
-    started_at: Date.now(),
-    error: null,
-  });
-  await enableProvider();
-  return { phase: "running", instance_id: state.instance_id, base_url: getState().base_url };
+  return {
+    phase: getState().phase,
+    instance_id: state.instance_id,
+    base_url: getState().base_url,
+  };
 }
 
 export async function runDelete(): Promise<Record<string, unknown>> {
@@ -657,7 +790,7 @@ function json(value: unknown): { content: string } {
 export const vastRentTool: ToolInfo = {
   name: "vast_rent",
   description:
-    "Start provisioning a vast.ai GPU: create an instance from the prebuilt llama.cpp image, download weights, serve, open tunnel, register the flint provider. Compiles llama.cpp only if the image has no server binary. Returns immediately with a job handle — poll vast_status. Idempotent and refuses to double-spend: returns already_running when the endpoint is live, in_progress when a job is running, resume_required when a paused instance with the profile label exists, and label_mismatch when the saved instance carries another label. It never rents while a matching instance exists.",
+    "Start or reattach a vast.ai GPU: create an instance from the prebuilt llama.cpp image, download weights, serve, open tunnel, register the flint provider. Returns immediately with a job handle; use vast_wait, never shell sleep. It never double-spends: already_running when live, in_progress when a job is running, recovering after a server restart (reattaches to the existing instance and finishes setup), resuming when a paused instance exists (it resumes automatically), label_mismatch when the saved instance belongs to another profile. If vast_status says the job died, call this — it repairs the situation, so there is nothing to debug by hand.",
   input: {
     type: "object",
     properties: {
@@ -674,10 +807,25 @@ export const vastRentTool: ToolInfo = {
 export const vastStatusTool: ToolInfo = {
   name: "vast_status",
   description:
-    "Report provisioning phase (provisioning|building|serving|running|paused|failed|absent), instance id, base URL, cost per hour, uptime and any error.",
+    "Report provisioning phase (provisioning|building|serving|running|paused|failed|absent), whether a job is alive in this process (job_alive), instance id, base URL, cost per hour, uptime, error and a hint with the next action.",
   input: { type: "object", properties: {}, additionalProperties: false },
   options: { namespace: VAST_NAMESPACE, codemode: true },
   execute: async () => json(await runStatus()),
+};
+
+export const vastWaitTool: ToolInfo = {
+  name: "vast_wait",
+  description:
+    "Wait up to timeoutSec seconds (1-120, default 90) for provisioning to finish, then return the same fields as vast_status with ready true/false. Use this instead of shell sleep, ps, ss or ssh polling. If it returns ready false, call it again.",
+  input: {
+    type: "object",
+    properties: {
+      timeoutSec: { type: "number", description: "seconds to wait, 1-120 (default 90)" },
+    },
+    additionalProperties: false,
+  },
+  options: { namespace: VAST_NAMESPACE, codemode: true },
+  execute: async (input) => json(await runWait((input ?? {}) as { timeoutSec?: number })),
 };
 
 export const vastPauseTool: ToolInfo = {
@@ -713,6 +861,7 @@ export function registerVastTools(ctx: Plugin.Context): Promise<Registration> {
     });
     editor.add(vastRentTool);
     editor.add(vastStatusTool);
+    editor.add(vastWaitTool);
     editor.add(vastPauseTool);
     editor.add(vastResumeTool);
     editor.add(vastDeleteTool);

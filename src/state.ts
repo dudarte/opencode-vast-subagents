@@ -22,6 +22,8 @@ export type VastState = {
   instance_id: string | null;
   ssh_host: string | null;
   ssh_port: string | null;
+  /** Key used at create time. Recovery must use the same key or SSH fails. */
+  ssh_key: string | null;
   base_url: string;
   phase: VastPhase;
   error: string | null;
@@ -34,6 +36,7 @@ export const absentState: VastState = {
   instance_id: null,
   ssh_host: null,
   ssh_port: null,
+  ssh_key: null,
   base_url: DEFAULT_BASE_URL,
   phase: "absent",
   error: null,
