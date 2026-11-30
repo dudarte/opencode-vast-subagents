@@ -1,0 +1,98 @@
+import type { Plugin } from "@opencode/plugin";
+
+export const STATE_KEY = "vast.subagents.state";
+export const DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1";
+
+/**
+ * Single coarse lifecycle value. The in-flight phases exist because a provision is
+ * long (compile + download + load) and must survive the tool call that started it.
+ */
+export type VastPhase =
+  | "absent"
+  | "provisioning"
+  | "building"
+  | "serving"
+  | "running"
+  | "paused"
+  | "failed";
+
+export const BUSY: readonly VastPhase[] = ["provisioning", "building", "serving"];
+
+export type VastState = {
+  instance_id: string | null;
+  ssh_host: string | null;
+  ssh_port: string | null;
+  base_url: string;
+  phase: VastPhase;
+  error: string | null;
+  cost_per_hour: number | null;
+  started_at: number | null;
+  updated_at: number | null;
+};
+
+export const absentState: VastState = {
+  instance_id: null,
+  ssh_host: null,
+  ssh_port: null,
+  base_url: DEFAULT_BASE_URL,
+  phase: "absent",
+  error: null,
+  cost_per_hour: null,
+  started_at: null,
+  updated_at: null,
+};
+
+// Sync mirror: transform callbacks run synchronously and cannot await storage.
+let current: VastState = absentState;
+
+export function getState(): VastState {
+  return current;
+}
+
+export function setState(state: VastState): void {
+  current = state;
+}
+
+export function busy(state: VastState = current): boolean {
+  return BUSY.includes(state.phase);
+}
+
+/** A job that has not updated for 20 minutes is presumed dead (server restart). */
+export function isStale(state: VastState = current, ms = 20 * 60_000): boolean {
+  return busy(state) && state.updated_at !== null && Date.now() - state.updated_at > ms;
+}
+
+export function uptimeMinutes(state: VastState = current): number | null {
+  if (state.phase !== "running" || state.started_at === null) return null;
+  return Math.max(0, Math.round((Date.now() - state.started_at) / 60_000));
+}
+
+export async function loadState(ctx: Plugin.Context): Promise<VastState> {
+  const stored = (await ctx.storage.get(STATE_KEY)) as VastState | null | undefined;
+  if (stored && typeof stored === "object" && "phase" in stored) {
+    current = { ...absentState, ...stored };
+  }
+  return current;
+}
+
+export async function persistState(
+  ctx: Plugin.Context,
+  state: VastState,
+): Promise<void> {
+  setState(state);
+  await ctx.storage.set(STATE_KEY, state);
+}
+
+export async function patchState(
+  ctx: Plugin.Context,
+  patch: Partial<VastState>,
+): Promise<VastState> {
+  const next: VastState = { ...getState(), ...patch, updated_at: Date.now() };
+  await persistState(ctx, next);
+  return next;
+}
+
+export async function clearState(ctx: Plugin.Context): Promise<void> {
+  setState(absentState);
+  await ctx.storage.remove(STATE_KEY);
+}

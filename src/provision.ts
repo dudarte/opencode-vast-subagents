@@ -1,0 +1,184 @@
+import { readFileSync } from "node:fs";
+import { redact, spawnText, vast, type SpawnResult } from "./vast";
+
+const HOME = process.env.HOME ?? "~";
+
+/** Shared between provision.sh and setup-model.sh. Contains no secrets. */
+export const STATE_FILE =
+  process.env.VAST_STATE_FILE ?? `${HOME}/.config/opencode/vast-subagents.state`;
+
+const SKILL_DIR =
+  process.env.VAST_SKILL_DIR ?? `${HOME}/.config/opencode/skills/vast-llm`;
+
+const VASTAI_BIN = process.env.VASTAI_BIN ?? `${HOME}/.local/bin/vastai`;
+
+export const PROVIDER_ID = "flint";
+
+export type Offer = {
+  id: string;
+  price: number;
+  inetDown: number;
+  diskBw: number;
+  reliability: number;
+};
+
+export class ProvisionError extends Error {}
+
+function skillEnv(): Record<string, string> {
+  return { VAST_STATE_FILE: STATE_FILE, STATE_FILE };
+}
+
+function num(v: unknown, fallback: number): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+/**
+ * Rank rentable offers.
+ *
+ * Price alone is the wrong objective, and so is network alone. Measured on this
+ * account: the cheapest RTX PRO 5000 shipped a QEMU virtual disk at 45 MB/s, which
+ * turned a 23 GB model load into 40+ minutes (the process blocks in state `Dl`).
+ * Offers at the same price offered 1110-17700 MB/s. Require a usable disk and a
+ * usable uplink, then take the cheapest of those.
+ */
+export async function pickOffers(filter: {
+  gpuName: string;
+  minReliability?: number;
+  minInetDown?: number;
+  minDiskBw?: number;
+  limit?: number;
+}): Promise<Offer[]> {
+  const res = await vast([
+    "search",
+    "offers",
+    `gpu_name=${filter.gpuName}`,
+    "-o",
+    "dph+",
+    "--raw",
+  ]);
+  if (res.code !== 0) return [];
+
+  let rows: Record<string, unknown>[];
+  try {
+    rows = JSON.parse(res.stdout) as Record<string, unknown>[];
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(rows)) return [];
+
+  const minRel = filter.minReliability ?? 0.95;
+  const minDown = filter.minInetDown ?? 1000;
+  const minDisk = filter.minDiskBw ?? 1000;
+
+  return rows
+    .map((row) => {
+      const rawRel = num(row.reliability2 ?? row.reliability, 1);
+      return {
+        id: String(row.id ?? row.ask_contract_id ?? ""),
+        price: num(row.dph_total ?? row.dph_base, Number.POSITIVE_INFINITY),
+        inetDown: num(row.inet_down, 0),
+        diskBw: num(row.disk_bw, 0),
+        reliability: rawRel > 1 ? rawRel / 100 : rawRel,
+      };
+    })
+    .filter(
+      (o) =>
+        o.id !== "" &&
+        Number.isFinite(o.price) &&
+        o.reliability >= minRel &&
+        o.inetDown >= minDown &&
+        o.diskBw >= minDisk,
+    )
+    .sort((a, b) => a.price - b.price)
+    .slice(0, filter.limit ?? 5);
+}
+
+/** Run provision.sh: create the instance, attach the key, wait for SSH, write state. */
+export async function provisionInstance(opts: {
+  offerId: string;
+  diskGb: string;
+  label: string;
+  sshKey: string;
+  waitSec?: number;
+}): Promise<SpawnResult> {
+  const res = await spawnText(
+    [
+      "bash",
+      `${SKILL_DIR}/scripts/provision.sh`,
+      "--yes",
+      "--offer-id",
+      opts.offerId,
+      "--disk",
+      opts.diskGb,
+      "--label",
+      opts.label,
+      "--wait-sec",
+      String(opts.waitSec ?? 150),
+    ],
+    { ...skillEnv(), SSH_KEY: opts.sshKey },
+  );
+  if (res.code !== 0) {
+    throw new ProvisionError(
+      `provision.sh failed (${res.code}): ${redact(res.stderr || res.stdout).slice(-600)}`,
+    );
+  }
+  return res;
+}
+
+/** Run setup-model.sh: build llama.cpp + download weights in parallel, then serve. */
+export async function setupModel(opts: {
+  modelRepo: string;
+  ggufFile: string;
+  modelDir: string;
+  ctx: string;
+  sshKey: string;
+}): Promise<SpawnResult> {
+  const res = await spawnText(
+    [
+      "bash",
+      `${SKILL_DIR}/scripts/setup-model.sh`,
+      "--model-repo",
+      opts.modelRepo,
+      "--gguf-file",
+      opts.ggufFile,
+      "--model-dir",
+      opts.modelDir,
+      "--name",
+      PROVIDER_ID,
+      "--ctx",
+      opts.ctx,
+    ],
+    { ...skillEnv(), SSH_KEY: opts.sshKey },
+  );
+  if (res.code !== 0) {
+    throw new ProvisionError(
+      `setup-model.sh failed (${res.code}): ${redact(res.stderr || res.stdout).slice(-600)}`,
+    );
+  }
+  return res;
+}
+
+export async function destroyInstance(id: string): Promise<void> {
+  await spawnText([
+    "bash",
+    "-c",
+    `printf 'y\\n' | "${VASTAI_BIN}" destroy instance "${id}"`,
+  ]);
+}
+
+/** Parse KEY=VALUE lines. Returns {} when the file is absent. */
+export function readStateFile(): Record<string, string> {
+  let text: string;
+  try {
+    text = readFileSync(STATE_FILE, "utf8");
+  } catch {
+    return {};
+  }
+  const out: Record<string, string> = {};
+  for (const line of text.split("\n")) {
+    const m = /^([A-Z_]+)=(.*)$/.exec(line.trim());
+    if (m) out[m[1]] = m[2];
+  }
+  return out;
+}

@@ -1,0 +1,475 @@
+import type { Info as ToolInfo, ToolEditor } from "@opencode/plugin/promise/tool";
+import type { Plugin } from "@opencode/plugin";
+import type { Registration } from "@opencode/plugin/promise/registration";
+import {
+  DEFAULT_BASE_URL,
+  absentState,
+  busy,
+  clearState,
+  getState,
+  isStale,
+  patchState,
+  persistState,
+  uptimeMinutes,
+  type VastState,
+} from "./state";
+import { wantProvider } from "./profiles";
+import {
+  destroyInstance,
+  pickOffers,
+  provisionInstance,
+  readStateFile,
+  setupModel,
+  type Offer,
+} from "./provision";
+import { startTunnel, stopTunnel, waitForModels, type Tunnel } from "./tunnel";
+import {
+  DEFAULT_HF_TOKEN_FILE,
+  DEFAULT_VAST_KEY_FILE,
+  redact,
+  secretPresent,
+  vast,
+} from "./vast";
+
+export const VAST_NAMESPACE = "vast";
+
+type Flavour = "flint";
+
+const PROFILES: Record<
+  Flavour,
+  { gpuName: string; modelRepo: string; ggufFile: string; modelDir: string; ctx: string }
+> = {
+  flint: {
+    gpuName: "RTX_PRO_5000",
+    modelRepo: "RecursiveSI/flint-nvfp4-gguf",
+    ggufFile: "flint-nvfp4.gguf",
+    modelDir: "/workspace/flint-nvfp4-gguf",
+    ctx: "262144",
+  },
+};
+
+let runtime: Plugin.Context | undefined;
+let tunnel: Tunnel | undefined;
+let job: Promise<void> | undefined;
+let cancelled = false;
+
+export function bindContext(ctx: Plugin.Context): void {
+  runtime = ctx;
+}
+
+function needContext(): Plugin.Context {
+  if (!runtime) throw new Error("vast.subagents: plugin context not bound");
+  return runtime;
+}
+
+function parseInstance(raw: string): {
+  status?: string;
+  host?: string;
+  port?: string;
+  dph?: number;
+} {
+  try {
+    const d = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      status: d.actual_status ? String(d.actual_status) : undefined,
+      host: d.ssh_host ? String(d.ssh_host) : undefined,
+      port: d.ssh_port ? String(d.ssh_port) : undefined,
+      dph: d.dph_total !== undefined ? Number(d.dph_total) : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+async function instanceInfo(id: string) {
+  const res = await vast(["show", "instance", id, "--raw"]);
+  return res.code === 0 ? parseInstance(res.stdout) : {};
+}
+
+async function waitForInstance(
+  id: string,
+  timeoutMs = 240_000,
+): Promise<{ host: string; port: string; dph?: number }> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const info = await instanceInfo(id);
+    if (info.host && info.port && info.status === "running") {
+      return { host: info.host, port: info.port, dph: info.dph };
+    }
+    await Bun.sleep(5000);
+  }
+  throw new Error(`instance ${id} did not reach running+ssh within ${timeoutMs}ms`);
+}
+
+async function ensureSecrets(): Promise<void> {
+  const missing: string[] = [];
+  if (!(await secretPresent(DEFAULT_VAST_KEY_FILE))) missing.push("vast.ai key");
+  if (!(await secretPresent(DEFAULT_HF_TOKEN_FILE))) missing.push("HF token");
+  if (missing.length > 0) {
+    throw new Error(`missing credential file(s): ${missing.join(", ")}`);
+  }
+}
+
+async function enableProvider(): Promise<void> {
+  wantProvider(true);
+  await needContext().provider.reload();
+}
+
+async function disableProvider(): Promise<void> {
+  wantProvider(false);
+  await needContext().provider.reload();
+}
+
+export type RentOptions = {
+  profile?: Flavour;
+  offerId?: string;
+  gpuName?: string;
+  sshKey?: string;
+  diskGb?: string;
+};
+
+/**
+ * Starts provisioning and returns immediately.
+ *
+ * A provision compiles llama.cpp and pulls ~23 GB, so it runs for 15-20 minutes.
+ * Awaiting that inside a tool call gets the call aborted by timeouts, which also
+ * kills the cleanup path and orphans a billing instance. So the caller gets a job
+ * handle and polls vast_status instead.
+ */
+export async function runRent(opts: RentOptions = {}): Promise<Record<string, unknown>> {
+  const ctx = needContext();
+  const state = getState();
+
+  if (state.phase === "running" && state.instance_id) {
+    if (await waitForModels(8080, 2000)) {
+      return {
+        status: "already_running",
+        instance_id: state.instance_id,
+        base_url: state.base_url,
+        model: "flint/flint",
+        cost_per_hour: state.cost_per_hour,
+      };
+    }
+  }
+
+  if (job || (busy(state) && !isStale(state))) {
+    return {
+      status: "in_progress",
+      phase: getState().phase,
+      instance_id: getState().instance_id,
+      note: "provisioning already under way; poll vast_status",
+    };
+  }
+
+  await ensureSecrets();
+
+  const flavour = PROFILES[opts.profile ?? "flint"];
+  const sshKey =
+    opts.sshKey ?? process.env.VAST_SSH_KEY ?? `${process.env.HOME ?? "~"}/.ssh/id_ed25519`;
+
+  const candidates: Offer[] = opts.offerId
+    ? [{ id: opts.offerId, price: 0, inetDown: 0, diskBw: 0, reliability: 1 }]
+    : await pickOffers({ gpuName: opts.gpuName ?? flavour.gpuName, limit: 3 });
+
+  if (candidates.length === 0) {
+    throw new Error(
+      `no rentable offer for ${opts.gpuName ?? flavour.gpuName} with inet_down >= 1000 and disk_bw >= 1000; pass offerId explicitly`,
+    );
+  }
+
+  // Persist intent BEFORE any long work so an abort is always recoverable.
+  cancelled = false;
+  await patchState(ctx, {
+    ...absentState,
+    phase: "provisioning",
+    error: null,
+  });
+
+  job = provisionJob(ctx, {
+    candidates,
+    sshKey,
+    flavour,
+    diskGb: opts.diskGb ?? "120",
+  })
+    .catch(() => {
+      // provisionJob records its own failure in state.
+    })
+    .finally(() => {
+      job = undefined;
+    });
+
+  return {
+    status: "provisioning",
+    offers: candidates.map((c) => c.id),
+    note: "build + download take 15-20 min; poll vast_status",
+  };
+}
+
+async function provisionJob(
+  ctx: Plugin.Context,
+  o: {
+    candidates: Offer[];
+    sshKey: string;
+    flavour: (typeof PROFILES)[Flavour];
+    diskGb: string;
+  },
+): Promise<void> {
+  const failures: string[] = [];
+
+  for (const offer of o.candidates) {
+    let instanceId: string | undefined;
+    try {
+      await patchState(ctx, {
+        phase: "provisioning",
+        instance_id: null,
+        ssh_host: null,
+        ssh_port: null,
+        error: null,
+      });
+
+      await provisionInstance({
+        offerId: offer.id,
+        diskGb: o.diskGb,
+        label: "flint-subagent",
+        sshKey: o.sshKey,
+        waitSec: 150,
+      });
+
+      const st = readStateFile();
+      instanceId = st.INSTANCE_ID;
+      if (!instanceId) throw new Error("provision.sh reported no INSTANCE_ID");
+      if (!st.SSH_HOST || !st.SSH_PORT) {
+        throw new Error("provision.sh reported no ssh endpoint");
+      }
+
+      await patchState(ctx, {
+        instance_id: instanceId,
+        ssh_host: st.SSH_HOST,
+        ssh_port: st.SSH_PORT,
+        phase: "building",
+      });
+
+      await setupModel({
+        modelRepo: o.flavour.modelRepo,
+        ggufFile: o.flavour.ggufFile,
+        modelDir: o.flavour.modelDir,
+        ctx: o.flavour.ctx,
+        sshKey: o.sshKey,
+      });
+
+      if (cancelled) throw new Error("cancelled");
+      await patchState(ctx, { phase: "serving" });
+
+      tunnel = startTunnel({ host: st.SSH_HOST, port: st.SSH_PORT, key: o.sshKey });
+      if (!(await waitForModels(8080, 180_000))) {
+        throw new Error("llama-server did not answer through the tunnel");
+      }
+
+      await patchState(ctx, {
+        phase: "running",
+        base_url: DEFAULT_BASE_URL,
+        started_at: Date.now(),
+        cost_per_hour: st.DPH_TOTAL ? Number(st.DPH_TOTAL) : null,
+        error: null,
+      });
+      await enableProvider();
+      return;
+    } catch (err) {
+      if (tunnel) {
+        stopTunnel(tunnel);
+        tunnel = undefined;
+      }
+      const id = instanceId ?? readStateFile().INSTANCE_ID;
+      if (id) await destroyInstance(id);
+
+      const msg = redact(err instanceof Error ? err.message : String(err));
+      failures.push(`${offer.id}: ${msg}`);
+      await patchState(ctx, {
+        phase: "provisioning",
+        instance_id: null,
+        ssh_host: null,
+        ssh_port: null,
+        error: `offer ${offer.id} failed: ${msg}`,
+      });
+    }
+  }
+
+  await patchState(ctx, {
+    phase: "failed",
+    instance_id: null,
+    ssh_host: null,
+    ssh_port: null,
+    error: `all ${o.candidates.length} offers failed:\n${failures.join("\n")}`,
+  });
+}
+
+export async function runStatus(): Promise<Record<string, unknown>> {
+  const state = getState();
+  const live = state.instance_id ? await instanceInfo(state.instance_id) : {};
+  const stale = isStale(state);
+  return {
+    phase: stale ? "failed" : state.phase,
+    stale: stale || undefined,
+    pct_elapsed: undefined,
+    instance_id: state.instance_id,
+    base_url: state.base_url,
+    cost_per_hour: state.cost_per_hour,
+    uptime_min: uptimeMinutes(state),
+    live_status: live.status,
+    error: state.error,
+    hint: stale
+      ? "no progress for 20 min; the job probably died with a server restart. Call vast_pause then vast_delete."
+      : undefined,
+  };
+}
+
+export async function runPause(): Promise<Record<string, unknown>> {
+  const ctx = needContext();
+  const state = getState();
+  cancelled = true;
+
+  if (tunnel) {
+    stopTunnel(tunnel);
+    tunnel = undefined;
+  }
+  if (state.instance_id) {
+    await vast(["stop", "instance", state.instance_id]);
+  }
+  await disableProvider();
+  await patchState(ctx, { phase: "paused" });
+
+  return {
+    phase: "paused",
+    instance_id: state.instance_id,
+    note: "GPU billing stopped; disk still bills. The flint model is removed from /models until resume.",
+  };
+}
+
+export async function runResume(): Promise<Record<string, unknown>> {
+  const ctx = needContext();
+  const state = getState();
+  if (!state.instance_id) throw new Error("nothing to resume: no instance in state");
+
+  const sshKey =
+    process.env.VAST_SSH_KEY ?? `${process.env.HOME ?? "~"}/.ssh/id_ed25519`;
+  const flavour = PROFILES.flint;
+  cancelled = false;
+
+  await vast(["start", "instance", state.instance_id]);
+  const info = await waitForInstance(state.instance_id);
+
+  await patchState(ctx, {
+    ssh_host: info.host,
+    ssh_port: info.port,
+    phase: "building",
+  });
+
+  await setupModel({
+    modelRepo: flavour.modelRepo,
+    ggufFile: flavour.ggufFile,
+    modelDir: flavour.modelDir,
+    ctx: flavour.ctx,
+    sshKey,
+  });
+
+  if (cancelled) throw new Error("cancelled");
+  await patchState(ctx, { phase: "serving" });
+
+  if (tunnel) stopTunnel(tunnel);
+  tunnel = startTunnel({ host: info.host, port: info.port, key: sshKey });
+  if (!(await waitForModels(8080, 180_000))) {
+    throw new Error("llama-server did not answer after resume");
+  }
+
+  await patchState(ctx, {
+    phase: "running",
+    started_at: Date.now(),
+    error: null,
+  });
+  await enableProvider();
+  return { phase: "running", instance_id: state.instance_id, base_url: getState().base_url };
+}
+
+export async function runDelete(): Promise<Record<string, unknown>> {
+  const ctx = needContext();
+  const state = getState();
+  cancelled = true;
+
+  if (tunnel) {
+    stopTunnel(tunnel);
+    tunnel = undefined;
+  }
+  if (state.instance_id) await destroyInstance(state.instance_id);
+  await disableProvider();
+  await clearState(ctx);
+  return { phase: "absent", instance_id: state.instance_id };
+}
+
+function json(value: unknown): { content: string } {
+  return { content: JSON.stringify(value) };
+}
+
+export const vastRentTool: ToolInfo = {
+  name: "vast_rent",
+  description:
+    "Start provisioning a vast.ai GPU: create instance, build llama.cpp, download weights, serve, open tunnel, register the flint provider. Returns immediately with a job handle — poll vast_status. Idempotent: returns already_running when the endpoint is live, in_progress when a job is running.",
+  input: {
+    type: "object",
+    properties: {
+      profile: { type: "string", enum: ["flint"] },
+      offerId: { type: "string", description: "vast.ai offer id; omitted means auto-pick by price with inet_down and disk_bw floors" },
+      sshKey: { type: "string", description: "absolute path to the ssh private key" },
+    },
+    additionalProperties: false,
+  },
+  options: { namespace: VAST_NAMESPACE, codemode: true },
+  execute: async (input) => json(await runRent((input ?? {}) as RentOptions)),
+};
+
+export const vastStatusTool: ToolInfo = {
+  name: "vast_status",
+  description:
+    "Report provisioning phase (provisioning|building|serving|running|paused|failed|absent), instance id, base URL, cost per hour, uptime and any error.",
+  input: { type: "object", properties: {}, additionalProperties: false },
+  options: { namespace: VAST_NAMESPACE, codemode: true },
+  execute: async () => json(await runStatus()),
+};
+
+export const vastPauseTool: ToolInfo = {
+  name: "vast_pause",
+  description:
+    "Stop the instance (GPU billing halts, disk keeps billing), cancel any running provision, close the tunnel and unregister the provider.",
+  input: { type: "object", properties: {}, additionalProperties: false },
+  options: { namespace: VAST_NAMESPACE, codemode: true },
+  execute: async () => json(await runPause()),
+};
+
+export const vastResumeTool: ToolInfo = {
+  name: "vast_resume",
+  description: "Start the paused instance, relaunch llama-server and the tunnel, re-register the provider.",
+  input: { type: "object", properties: {}, additionalProperties: false },
+  options: { namespace: VAST_NAMESPACE, codemode: true },
+  execute: async () => json(await runResume()),
+};
+
+export const vastDeleteTool: ToolInfo = {
+  name: "vast_delete",
+  description: "Destroy the instance, cancel any running provision, close the tunnel, unregister the provider and clear state.",
+  input: { type: "object", properties: {}, additionalProperties: false },
+  options: { namespace: VAST_NAMESPACE, codemode: true },
+  execute: async () => json(await runDelete()),
+};
+
+export function registerVastTools(ctx: Plugin.Context): Promise<Registration> {
+  return ctx.tool.transform((editor: ToolEditor) => {
+    editor.namespace({
+      name: VAST_NAMESPACE,
+      description: "Rent, pause, resume and delete a vast.ai GPU that serves a local coding model.",
+    });
+    editor.add(vastRentTool);
+    editor.add(vastStatusTool);
+    editor.add(vastPauseTool);
+    editor.add(vastResumeTool);
+    editor.add(vastDeleteTool);
+  });
+}
