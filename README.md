@@ -18,7 +18,15 @@ Prerequisites on the machine:
 
 - OpenCode **2.x** (`opencode --version`). If plain `opencode` is a v1 binary, use the v2
   binary/alias.
-- `vastai` CLI on `PATH`, or at `$HOME/.local/bin/vastai` (`VASTAI` overrides).
+- `vastai` CLI. The plugin resolves, in order: `$VASTAI_BIN`, `vastai` on `PATH`, then
+  `$HOME/.local/bin/vastai`. Install it with:
+
+  ```bash
+  pipx install vastai          # or: python3 -m pip install --user vastai
+  ```
+
+  Both the plugin and the bundled scripts tell you exactly what is missing instead of
+  failing with `ENOENT`.
 - `ssh` and `git`.
 - A vast.ai API key at `$HOME/.config/vastai/vast_api_key`.
 - A Hugging Face token at `$HOME/.config/flint/hf_token`. This model repo is public, so a

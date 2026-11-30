@@ -29,9 +29,11 @@ import { existsSync } from "node:fs";
 import {
   DEFAULT_HF_TOKEN_FILE,
   DEFAULT_VAST_KEY_FILE,
+  DEFAULT_VASTAI_PATH,
   redact,
   secretPresent,
   vast,
+  vastaiBin,
 } from "./vast";
 
 export const VAST_NAMESPACE = "vast";
@@ -178,6 +180,31 @@ async function ensureSecrets(): Promise<void> {
   }
 }
 
+/**
+ * Fail with instructions rather than spawning a binary that is not there. On a fresh
+ * machine the first thing a user hits is a missing CLI, and ENOENT from posix_spawn is
+ * not an actionable message.
+ */
+async function ensureVastCli(): Promise<void> {
+  const bin = vastaiBin();
+  if (!existsSync(bin)) {
+    throw new Error(
+      `vast.ai CLI not found: no "vastai" on PATH and no file at ${DEFAULT_VASTAI_PATH}. ` +
+        `Install with "pipx install vastai" (or "pip install --user vastai"), put the API key in ` +
+        `${DEFAULT_VAST_KEY_FILE}, then retry. Set VASTAI_BIN if the binary lives elsewhere. ` +
+        `Nothing was created and nothing is billing.`,
+    );
+  }
+  const probe = await vast(["show", "instances", "--raw"]);
+  if (probe.code !== 0) {
+    const detail = redact((probe.stderr || probe.stdout).trim()).slice(0, 300);
+    throw new Error(
+      `vast.ai CLI found at ${bin} but it did not work: ${detail || "no output"}. ` +
+        `Check the API key in ${DEFAULT_VAST_KEY_FILE}. Nothing was created and nothing is billing.`,
+    );
+  }
+}
+
 async function enableProvider(): Promise<void> {
   wantProvider(true);
   await needContext().provider.reload();
@@ -230,6 +257,7 @@ export async function runRent(opts: RentOptions = {}): Promise<Record<string, un
   }
 
   await ensureSecrets();
+  await ensureVastCli();
 
   const flavour = PROFILES[opts.profile ?? "flint"];
   const sshKey = resolveSshKey(opts.sshKey);

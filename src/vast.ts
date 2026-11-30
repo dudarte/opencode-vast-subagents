@@ -2,8 +2,18 @@
 
 const HOME = process.env.HOME ?? "~";
 
-export const VASTAI_BIN =
-  process.env.VASTAI_BIN ?? `${HOME}/.local/bin/vastai`;
+/** Where a `pip install --user` / manual install normally lands. */
+export const DEFAULT_VASTAI_PATH = `${HOME}/.local/bin/vastai`;
+
+/**
+ * Resolve the binary at call time, not import time: PATH is where pipx and pip
+ * actually install it, and a user may install it while the plugin is already loaded.
+ * The old constant-only version looked at ~/.local/bin/vastai and missed both cases.
+ */
+export function vastaiBin(): string {
+  if (process.env.VASTAI_BIN) return process.env.VASTAI_BIN;
+  return Bun.which("vastai") ?? DEFAULT_VASTAI_PATH;
+}
 
 export const DEFAULT_VAST_KEY_FILE =
   process.env.VAST_KEY_FILE ?? `${HOME}/.config/vastai/vast_api_key`;
@@ -51,6 +61,11 @@ export async function secretPresent(path: string): Promise<boolean> {
   }
 }
 
-export function vast(args: string[]): Promise<SpawnResult> {
-  return spawnText([VASTAI_BIN, ...args]);
+export async function vast(args: string[]): Promise<SpawnResult> {
+  try {
+    return await spawnText([vastaiBin(), ...args]);
+  } catch (err) {
+    // Missing binary or exec failure: report it as a result, so status reads still work.
+    return { code: -1, stdout: "", stderr: err instanceof Error ? err.message : String(err) };
+  }
 }

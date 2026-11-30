@@ -1,5 +1,5 @@
 import { readFileSync, rmSync, statSync } from "node:fs";
-import { redact, spawnText, vast, type SpawnResult } from "./vast";
+import { redact, spawnText, vast, vastaiBin, type SpawnResult } from "./vast";
 
 const HOME = process.env.HOME ?? "~";
 
@@ -26,7 +26,6 @@ function scriptsDir(): string {
   return SKILL_SCRIPTS;
 }
 
-const VASTAI_BIN = process.env.VASTAI_BIN ?? `${HOME}/.local/bin/vastai`;
 
 export const PROVIDER_ID = "flint";
 
@@ -187,7 +186,7 @@ export async function destroyInstance(id: string): Promise<void> {
   await spawnText([
     "bash",
     "-c",
-    `printf 'y\\n' | "${VASTAI_BIN}" destroy instance "${id}"`,
+    `printf 'y\\n' | "${vastaiBin()}" destroy instance "${id}"`,
   ]);
 }
 
