@@ -94,7 +94,7 @@ if [ -n "$OFFER_ID" ] && [ -n "$GPU_NAME" ]; then
   die "--offer-id and --gpu-name are mutually exclusive"
 fi
 CTX="${CTX:-262144}"
-WAIT_SEC="${WAIT_SEC:-180}"
+WAIT_SEC="${WAIT_SEC:-240}"
 case "$WAIT_SEC" in ''|*[!0-9]*) die "--wait-sec must be numeric" ;; esac
 
 print_plan() {
@@ -159,18 +159,27 @@ SSH_PORT="$(printf '%s' "$RAW" | grep -oE '"ssh_port"[[:space:]]*:[[:space:]]*[0
 DEADLINE=$(( $(date +%s) + WAIT_SEC ))
 SSH_OUT=""
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
-  if [ -z "$SSH_HOST" ] || [ -z "$SSH_PORT" ]; then
-    RAW="$("$VASTAI" show instance "$INSTANCE_ID" --raw)"
-    SSH_HOST="$(printf '%s' "$RAW" | grep -oE '"ssh_host"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed -e 's/.*:[[:space:]]*"//' -e 's/"$//' || true)"
-    SSH_PORT="$(printf '%s' "$RAW" | grep -oE '"ssh_port"[[:space:]]*:[[:space:]]*[0-9]+' | head -n 1 | grep -oE '[0-9]+' || true)"
-  fi
+  # Re-read every tick: the endpoint can change while booting, and the instance can
+  # die. A host that stops its own container will never answer SSH, so waiting out
+  # the full deadline there only burns time.
+  RAW="$("$VASTAI" show instance "$INSTANCE_ID" --raw 2>/dev/null || true)"
+  ACTUAL="$(printf '%s' "$RAW" | grep -oE '"actual_status"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed -e 's/.*"[[:space:]]*:[[:space:]]*"//' -e 's/"$//' || true)"
+  SSH_HOST="$(printf '%s' "$RAW" | grep -oE '"ssh_host"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed -e 's/.*:[[:space:]]*"//' -e 's/"$//' || true)"
+  SSH_PORT="$(printf '%s' "$RAW" | grep -oE '"ssh_port"[[:space:]]*:[[:space:]]*[0-9]+' | head -n 1 | grep -oE '[0-9]+' || true)"
+
+  case "$ACTUAL" in
+    exited|stopped|failed|error)
+      die "instance ${INSTANCE_ID} reached actual_status=${ACTUAL} during boot; not waiting ${WAIT_SEC}s for a host that has already given up"
+      ;;
+  esac
+
   if [ -n "$SSH_HOST" ] && [ -n "$SSH_PORT" ]; then
     SSH_OUT="$(ssh -i "$SSH_KEY" -p "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=8 "root@${SSH_HOST}" 'echo SSH_OK' 2>/dev/null || true)"
     if printf '%s' "$SSH_OUT" | grep -q SSH_OK; then
       break
     fi
   fi
-  sleep 5
+  sleep 3
 done
 
 if ! printf '%s' "$SSH_OUT" | grep -q SSH_OK; then

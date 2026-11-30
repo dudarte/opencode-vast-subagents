@@ -171,7 +171,7 @@ export async function runRent(opts: RentOptions = {}): Promise<Record<string, un
 
   const candidates: Offer[] = opts.offerId
     ? [{ id: opts.offerId, price: 0, inetDown: 0, diskBw: 0, reliability: 1 }]
-    : await pickOffers({ gpuName: opts.gpuName ?? flavour.gpuName, limit: 2 });
+    : await pickOffers({ gpuName: opts.gpuName ?? flavour.gpuName, limit: 3 });
 
   if (candidates.length === 0) {
     throw new Error(
@@ -247,7 +247,7 @@ async function provisionJob(
         diskGb: o.diskGb,
         label: "flint-subagent",
         sshKey: o.sshKey,
-        waitSec: 240,
+        waitSec: Number(process.env.VAST_WAIT_SEC ?? 240),
       });
       let seen = false;
       for (;;) {

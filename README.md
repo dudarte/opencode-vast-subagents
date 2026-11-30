@@ -76,6 +76,7 @@ the promise died with a server restart, and `vast_pause` / `vast_delete` will cl
 
 - `vastai stop` halts GPU billing but the disk still bills.
 - Resume is ~60-90 s boot, plus the model load; server and tunnel do not survive a pause.
+  `/workspace` survives, so the 10-minute compile and the 23 GB download are not repeated.
 - One instance per session. No pooling.
 - Provider disappears from `/models` while paused (by design).
 - Naming one model today. `flint` is the only entry in `PROFILES`; adding another GPU/model
@@ -87,7 +88,7 @@ Price alone is the wrong objective: the cheapest host for a given GPU is frequen
 one with a slow uplink, and the weights are ~23 GB.
 
 `vast_rent` therefore requires **`inet_down >= 1000 Mbps`** *and*
-**`disk_bw >= 1000 MB/s`**, then takes the cheapest match, ranking up to two candidates.
+**`disk_bw >= 1000 MB/s`**, then takes the cheapest match, ranking up to three candidates.
 
 A host that looks fine by price and network can still be unusable, because the model has
 to be read off disk before it serves:
@@ -115,11 +116,15 @@ measured at roughly **+$0.10/hr** (search 0.604 → live 0.711). Budget from the
 
 ## Failure handling
 
-- Each attempt waits a **bounded 240 s wall clock** for SSH. The bound is wall-clock, not
-  an iteration count — an earlier revision counted iterations, so `ConnectTimeout=8` plus
-  `sleep 5` silently turned "150 s" into ~6.5 minutes per host.
+- Each attempt waits **240 s** (4 min) for SSH. The bound is wall-clock, not an iteration count —
+  an earlier revision counted iterations, so `ConnectTimeout=8` plus `sleep 5` silently
+  turned "150 s" into ~6.5 minutes per host.
 - A host that is still booting past the bound is **destroyed**, and the next ranked offer
-  is tried (at most two).
+  is tried (at most three).
+- A host that reports `exited` / `stopped` / `failed` is dropped **immediately** rather
+  than waiting out the 240 s. One machine (`156628`) accepted the instance, booted the
+  container, then failed to reach vast's SSH proxy nine times and stopped itself after
+  140 s; every second spent waiting on it was wasted.
 - The instance id is written to the state file immediately after `create`, and the plugin
   polls that file during provisioning, so `vast_status` shows a destroyable id within
   seconds of creation. The file is removed before each attempt, so a retry cannot adopt
@@ -127,6 +132,19 @@ measured at roughly **+$0.10/hr** (search 0.604 → live 0.711). Budget from the
 - `vast_rent` is idempotent: if state says running and `/v1/models` answers, it returns the
   existing handle instead of renting again; while a job is in flight it returns
   `in_progress`.
+
+### Architect prompt
+
+The `architect` prompt is part of the contract, not decoration. It encodes what the tools
+cannot enforce: rent is a **background job**, so delegation must wait for `phase: running`
+instead of happening right after `vast_rent` returns; rent is called once (`in_progress`
+means wait, `paused` means `vast_resume`); a `failed` or stale job is reported, not
+retried, because every retry is billable; and a green test suite is not proof the change
+is correct, so diffs are read and semantics checked.
+
+The `execute.before` hook backs this up: delegating to `coder` while the endpoint is
+`building` is refused with an actionable message rather than launching a subagent against
+a model that is not registered yet.
 
 ### Cancellation
 

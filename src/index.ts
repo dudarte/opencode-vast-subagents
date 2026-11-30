@@ -2,13 +2,13 @@ import { Plugin } from "@opencode/plugin";
 import { bindContext, registerVastTools, runRent } from "./tools";
 import { CODER_ID, registerVastAgents } from "./agents";
 import { PROVIDER_ID, flintModel, providerInfo, providerWanted } from "./profiles";
-import { getState, loadState, busy } from "./state";
+import { getState, loadState, busy, isStale } from "./state";
+import { redact } from "./vast";
 
 /**
- * If the model a subagent will use needs the rented endpoint, bring it up first.
+ * If the model a subagent will use needs the rented endpoint, make sure it is up.
  * The event shape for the target agent is not fully pinned down, so this checks
- * every plausible location and treats rent as idempotent (a live endpoint is a
- * cheap no-op).
+ * every plausible location.
  */
 function targetsCoder(event: {
   tool: unknown;
@@ -29,6 +29,10 @@ function targetsCoder(event: {
     .map(String);
   return candidates.includes(String(CODER_ID));
 }
+
+const WAIT_HINT =
+  "A cold start takes 15-20 minutes (boot, then compile + ~23 GB download, then load). " +
+  'Poll vast_status; delegate once it reports "running". Do not call vast_rent again.';
 
 export default Plugin.define({
   id: "vast.subagents",
@@ -51,17 +55,44 @@ export default Plugin.define({
       if (editor.get(PROVIDER_ID)) editor.remove(PROVIDER_ID);
     });
 
+    // Delegating before the endpoint is live would launch coder against a model that
+    // is not registered yet. Deny with an actionable message instead: rent is a
+    // background job, so "rent then immediately delegate" can no longer work.
     const hook = await ctx.tool.hook("execute.before", async (event) => {
       if (!targetsCoder(event as { tool: unknown; agent?: unknown; input?: unknown })) {
         return;
       }
-      if (getState().phase === "running" || busy()) return;
+      const state = getState();
+
+      if (state.phase === "running") return;
+
+      if (state.phase === "paused") {
+        throw new Error(
+          "flint endpoint is paused. Call vast_resume, wait for phase to reach " +
+            `"running", then delegate again.${state.instance_id ? ` Instance: ${state.instance_id}.` : ""}`,
+        );
+      }
+
+      if (busy(state) && !isStale(state)) {
+        throw new Error(
+          `flint endpoint is not ready (phase: ${state.phase}). ${WAIT_HINT}` +
+            (state.instance_id ? ` Instance: ${state.instance_id}.` : ""),
+        );
+      }
+
       try {
         await runRent();
-      } catch {
-        // Fail soft: the subagent call surfaces the failure as a normal tool error
-        // instead of deadlocking the session.
+      } catch (err) {
+        throw new Error(
+          `could not start the flint endpoint: ${redact(
+            err instanceof Error ? err.message : String(err),
+          )}`,
+        );
       }
+      throw new Error(
+        `flint endpoint provisioning just started (phase: ${getState().phase}). ${WAIT_HINT}` +
+          (getState().instance_id ? ` Instance: ${getState().instance_id}.` : ""),
+      );
     });
 
     return () => {
