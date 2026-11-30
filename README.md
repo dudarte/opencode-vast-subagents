@@ -4,6 +4,31 @@ OpenCode **V2** plugin that wires a cheap "thinking" primary agent (`architect`)
 coder subagent (`coder`) served from a rented [vast.ai](https://vast.ai) GPU, with the
 instance lifecycle driven by registered tools instead of shell commands.
 
+## Install
+
+```bash
+opencode2 plugin add git+https://github.com/dudarte/opencode-vast-subagents.git
+```
+
+Then start a session, pick the **architect** agent, and ask for something that needs code.
+The architect calls `vast_rent`, delegates to `coder`, reviews the diff, and pauses the
+instance when idle.
+
+Prerequisites on the machine:
+
+- OpenCode **2.x** (`opencode --version`). If plain `opencode` is a v1 binary, use the v2
+  binary/alias.
+- `vastai` CLI on `PATH`, or at `$HOME/.local/bin/vastai` (`VASTAI` overrides).
+- `ssh` and `git`.
+- A vast.ai API key at `$HOME/.config/vastai/vast_api_key`.
+- A Hugging Face token at `$HOME/.config/flint/hf_token` (the weights are gated).
+- An SSH key pair; the public key is attached to the instance. Defaults to
+  `$HOME/.ssh/id_ed25519`, override with `VAST_SSH_KEY` or the `sshKey` tool input.
+
+The two provisioning scripts ship in `scripts/`, so nothing else has to be installed.
+`VAST_SCRIPTS_DIR` points the plugin at a different copy if you keep one (for example an
+existing `~/.config/opencode/skills/vast-llm` install).
+
 ## What it does
 
 - Registers five deterministic lifecycle tools:
@@ -11,8 +36,8 @@ instance lifecycle driven by registered tools instead of shell commands.
     returns immediately with a job handle. Poll `vast_status`. It does not block, on
     purpose: a 15–20 minute build inside a tool call gets the call aborted by timeouts,
     and the aborted process takes its cleanup path with it — orphaning a billing
-    instance. Fire-and-forget plus persisted phase is what makes that recoverable.
-  - `vast_status` — `{state, instance_id, base_url, cost_per_hour, uptime_min}`.
+    instance. Fire-and-forget plus a persisted phase is what makes that recoverable.
+  - `vast_status` — `{phase, instance_id, base_url, cost_per_hour, uptime_min, error}`.
   - `vast_pause` — stop instance, kill tunnel, remove provider.
   - `vast_resume` — start, wait SSH, relaunch llama-server + tunnel, re-register provider.
   - `vast_delete` — destroy instance, kill tunnel, remove provider, clear state.
@@ -22,6 +47,23 @@ instance lifecycle driven by registered tools instead of shell commands.
 - Registers `architect` (primary, plan + review only, never writes code, delegates to
   `coder`, reviews, pauses when idle, deletes when done) and `coder` (subagent, pinned to
   `flint/flint`, full edit + shell access).
+
+### Phases
+
+`vast_status.phase` is the single source of truth:
+
+| phase | meaning |
+|---|---|
+| `absent` | nothing rented |
+| `provisioning` | `vastai create` running, or waiting for SSH |
+| `building` | compiling llama.cpp and downloading ~23 GB |
+| `serving` | weights loading, tunnel opening, health check pending |
+| `running` | tunnel up, `/v1/models` answers, provider registered |
+| `paused` | instance stopped (GPU billing halted, disk still bills) |
+| `failed` | all candidates failed; `error` has the reasons |
+
+A job that has not updated its phase for 15 minutes is reported as `failed` with a hint:
+the promise died with a server restart, and `vast_pause` / `vast_delete` will clear it.
 
 ## V2 pin
 
@@ -33,9 +75,11 @@ instance lifecycle driven by registered tools instead of shell commands.
 ## Caveats
 
 - `vastai stop` halts GPU billing but the disk still bills.
-- Resume is ~60-90 s boot + ~30 s model load; server and tunnel do not survive a pause.
+- Resume is ~60-90 s boot, plus the model load; server and tunnel do not survive a pause.
 - One instance per session. No pooling.
 - Provider disappears from `/models` while paused (by design).
+- Naming one model today. `flint` is the only entry in `PROFILES`; adding another GPU/model
+  pair means adding an entry and a `flintModel`-shaped descriptor.
 
 ## Offer selection
 
@@ -43,7 +87,7 @@ Price alone is the wrong objective: the cheapest host for a given GPU is frequen
 one with a slow uplink, and the weights are ~23 GB.
 
 `vast_rent` therefore requires **`inet_down >= 1000 Mbps`** *and*
-**`disk_bw >= 1000 MB/s`**, then takes the cheapest match, ranking up to three candidates.
+**`disk_bw >= 1000 MB/s`**, then takes the cheapest match, ranking up to two candidates.
 
 A host that looks fine by price and network can still be unusable, because the model has
 to be read off disk before it serves:
@@ -71,12 +115,26 @@ measured at roughly **+$0.10/hr** (search 0.604 → live 0.711). Budget from the
 
 ## Failure handling
 
-- Instance creation waits a **bounded 150 s** for SSH (`--wait-sec`). A host that is still
-  booting past that is **destroyed**, and the next ranked offer is tried (up to 3).
-- The instance id is written to the state file immediately after `create`, so any later
-  failure still knows what to destroy. A half-built instance is never left billing.
+- Each attempt waits a **bounded 240 s wall clock** for SSH. The bound is wall-clock, not
+  an iteration count — an earlier revision counted iterations, so `ConnectTimeout=8` plus
+  `sleep 5` silently turned "150 s" into ~6.5 minutes per host.
+- A host that is still booting past the bound is **destroyed**, and the next ranked offer
+  is tried (at most two).
+- The instance id is written to the state file immediately after `create`, and the plugin
+  polls that file during provisioning, so `vast_status` shows a destroyable id within
+  seconds of creation. The file is removed before each attempt, so a retry cannot adopt
+  the previous attempt's dead id.
 - `vast_rent` is idempotent: if state says running and `/v1/models` answers, it returns the
-  existing handle instead of renting again.
+  existing handle instead of renting again; while a job is in flight it returns
+  `in_progress`.
+
+### Cancellation
+
+`vast_pause` and `vast_delete` write a timestamp to plugin storage. The provisioning job
+checks it before each candidate, on every two-second tick while waiting for the instance,
+and after the build. This matters because a **plugin reload does not stop an in-flight
+job** — the old module keeps running with its own candidate list after the new module has
+taken over. A flag in storage is visible to both.
 
 ### If the OpenCode server restarts mid-rent
 
@@ -99,20 +157,34 @@ use `vast_pause` then resume, or delete and rent again.
 `$HOME/.ssh/id_ed25519`. If your key lives elsewhere, pass it explicitly — the agent
 cannot guess.
 
+## Why provisioning is a background job
+
+Measured on a 1× RTX PRO 5000 with 24 cores and a 1 Gbps uplink, nothing cached:
+
+| stage | time |
+|---|---|
+| create → sshd answers | 60–240 s |
+| llama.cpp build (`-DGGML_CUDA=ON`, arch 120) | ~10 min |
+| `hf download` of the 22.9 GB GGUF | 2–6 min (parallel with build) |
+| load 23 GB into VRAM, bind `:8080` | 30–120 s |
+
+That is 15–20 minutes for a cold instance, every time. The first version awaited it inside
+the tool call; the harness aborted the call around the ten-minute mark, which killed the
+cleanup path and left a billing instance behind. Backgrounding the job is what fixes that,
+not a longer timeout.
+
 ## Uninstall
 
 ```bash
-npm uninstall @opencode/plugin
+opencode2 plugin remove opencode-vast-subagents
 ```
 
 Remove the plugin entry from `opencode.jsonc` and restart OpenCode V2. The plugin never
 touches `opencode.jsonc` at runtime.
 
-## Requirements
+## Security
 
-- `vastai` CLI on PATH.
-- Both credential files present:
-  - `$HOME/.config/vastai/vast_api_key`
-  - `$HOME/.config/flint/hf_token`
 - Secrets are read with `Bun.file(...).text()` and passed to child processes via env only;
   never logged, never in tool results, never in error messages.
+- `vastai create` returns an `instance_api_key`; it is redacted before any output is
+  surfaced.

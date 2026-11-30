@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync, statSync } from "node:fs";
 import { redact, spawnText, vast, type SpawnResult } from "./vast";
 
 const HOME = process.env.HOME ?? "~";
@@ -7,8 +7,24 @@ const HOME = process.env.HOME ?? "~";
 export const STATE_FILE =
   process.env.VAST_STATE_FILE ?? `${HOME}/.config/opencode/vast-subagents.state`;
 
-const SKILL_DIR =
-  process.env.VAST_SKILL_DIR ?? `${HOME}/.config/opencode/skills/vast-llm`;
+/**
+ * Provisioning is done by two shell scripts. They ship inside this package so a
+ * git install needs nothing else on the machine; an existing vast-llm skill
+ * install is still honoured, and VAST_SCRIPTS_DIR overrides both.
+ */
+const BUNDLED_SCRIPTS = `${import.meta.dir}/../scripts`;
+const SKILL_SCRIPTS = `${HOME}/.config/opencode/skills/vast-llm/scripts`;
+
+function scriptsDir(): string {
+  const override = process.env.VAST_SCRIPTS_DIR;
+  if (override) return override;
+  try {
+    if (statSync(`${BUNDLED_SCRIPTS}/provision.sh`).isFile()) return BUNDLED_SCRIPTS;
+  } catch {
+    // not bundled: fall through to the skill install
+  }
+  return SKILL_SCRIPTS;
+}
 
 const VASTAI_BIN = process.env.VASTAI_BIN ?? `${HOME}/.local/bin/vastai`;
 
@@ -102,10 +118,14 @@ export async function provisionInstance(opts: {
   sshKey: string;
   waitSec?: number;
 }): Promise<SpawnResult> {
+  // A previous attempt leaves INSTANCE_ID in this file. Callers poll it while the
+  // instance boots, so an unremoved file would hand them a dead instance id.
+  rmSync(STATE_FILE, { force: true });
+
   const res = await spawnText(
     [
       "bash",
-      `${SKILL_DIR}/scripts/provision.sh`,
+      `${scriptsDir()}/provision.sh`,
       "--yes",
       "--offer-id",
       opts.offerId,
@@ -137,7 +157,7 @@ export async function setupModel(opts: {
   const res = await spawnText(
     [
       "bash",
-      `${SKILL_DIR}/scripts/setup-model.sh`,
+      `${scriptsDir()}/setup-model.sh`,
       "--model-repo",
       opts.modelRepo,
       "--gguf-file",

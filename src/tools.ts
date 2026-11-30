@@ -8,8 +8,10 @@ import {
   clearState,
   getState,
   isStale,
+  cancelToken,
   patchState,
   persistState,
+  requestCancel,
   uptimeMinutes,
   type VastState,
 } from "./state";
@@ -169,7 +171,7 @@ export async function runRent(opts: RentOptions = {}): Promise<Record<string, un
 
   const candidates: Offer[] = opts.offerId
     ? [{ id: opts.offerId, price: 0, inetDown: 0, diskBw: 0, reliability: 1 }]
-    : await pickOffers({ gpuName: opts.gpuName ?? flavour.gpuName, limit: 3 });
+    : await pickOffers({ gpuName: opts.gpuName ?? flavour.gpuName, limit: 2 });
 
   if (candidates.length === 0) {
     throw new Error(
@@ -179,6 +181,7 @@ export async function runRent(opts: RentOptions = {}): Promise<Record<string, un
 
   // Persist intent BEFORE any long work so an abort is always recoverable.
   cancelled = false;
+  const token = await cancelToken(ctx);
   await patchState(ctx, {
     ...absentState,
     phase: "provisioning",
@@ -190,6 +193,7 @@ export async function runRent(opts: RentOptions = {}): Promise<Record<string, un
     sshKey,
     flavour,
     diskGb: opts.diskGb ?? "120",
+    token,
   })
     .catch(() => {
       // provisionJob records its own failure in state.
@@ -212,11 +216,20 @@ async function provisionJob(
     sshKey: string;
     flavour: (typeof PROFILES)[Flavour];
     diskGb: string;
+    token: number;
   },
 ): Promise<void> {
   const failures: string[] = [];
+  const aborted = async () => cancelled || (await cancelToken(ctx)) !== o.token;
 
   for (const offer of o.candidates) {
+    if (await aborted()) {
+      await patchState(ctx, {
+        phase: "paused",
+        error: "cancelled by vast_pause/vast_delete",
+      });
+      return;
+    }
     let instanceId: string | undefined;
     try {
       await patchState(ctx, {
@@ -227,13 +240,46 @@ async function provisionJob(
         error: null,
       });
 
-      await provisionInstance({
+      // Surface the instance id the moment provision.sh writes it, so a crash during
+      // boot still leaves a destroyable handle instead of an invisible billing box.
+      const provisioning = provisionInstance({
         offerId: offer.id,
         diskGb: o.diskGb,
         label: "flint-subagent",
         sshKey: o.sshKey,
-        waitSec: 150,
+        waitSec: 240,
       });
+      let seen = false;
+      for (;;) {
+        const tick = await Promise.race([
+          provisioning.then(() => "done" as const),
+          Bun.sleep(2000).then(() => "tick" as const),
+        ]);
+        if (!seen) {
+          const id = readStateFile().INSTANCE_ID;
+          if (id) {
+            seen = true;
+            await patchState(ctx, { instance_id: id });
+          }
+        }
+        if (await aborted()) {
+          void provisioning.catch(() => {});
+          const id = readStateFile().INSTANCE_ID;
+          if (id) await destroyInstance(id);
+          await patchState(ctx, {
+            phase: "paused",
+            instance_id: null,
+            ssh_host: null,
+            ssh_port: null,
+            error: "cancelled",
+          });
+          return;
+        }
+        if (tick === "done") break;
+      }
+      await provisioning;
+
+      if (cancelled) throw new Error("cancelled");
 
       const st = readStateFile();
       instanceId = st.INSTANCE_ID;
@@ -327,6 +373,7 @@ export async function runPause(): Promise<Record<string, unknown>> {
   const ctx = needContext();
   const state = getState();
   cancelled = true;
+  await requestCancel(ctx);
 
   if (tunnel) {
     stopTunnel(tunnel);
@@ -394,6 +441,7 @@ export async function runDelete(): Promise<Record<string, unknown>> {
   const ctx = needContext();
   const state = getState();
   cancelled = true;
+  await requestCancel(ctx);
 
   if (tunnel) {
     stopTunnel(tunnel);

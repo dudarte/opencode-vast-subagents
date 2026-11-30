@@ -57,8 +57,8 @@ export function busy(state: VastState = current): boolean {
   return BUSY.includes(state.phase);
 }
 
-/** A job that has not updated for 20 minutes is presumed dead (server restart). */
-export function isStale(state: VastState = current, ms = 20 * 60_000): boolean {
+/** A job that has not updated for 15 minutes is presumed dead (server restart). */
+export function isStale(state: VastState = current, ms = 15 * 60_000): boolean {
   return busy(state) && state.updated_at !== null && Date.now() - state.updated_at > ms;
 }
 
@@ -95,4 +95,23 @@ export async function patchState(
 export async function clearState(ctx: Plugin.Context): Promise<void> {
   setState(absentState);
   await ctx.storage.remove(STATE_KEY);
+}
+
+/**
+ * Cross-reload cancellation.
+ *
+ * A plugin reload replaces this module but does NOT stop a promise the previous
+ * module already started — that orphan keeps calling provision.sh and creating
+ * instances. A timestamp in storage is visible to both, so a pause/delete issued
+ * after a reload can still stop an earlier job.
+ */
+export const CANCEL_KEY = "vast.subagents.cancel";
+
+export async function cancelToken(ctx: Plugin.Context): Promise<number> {
+  const v = await ctx.storage.get(CANCEL_KEY);
+  return typeof v === "number" ? v : 0;
+}
+
+export async function requestCancel(ctx: Plugin.Context): Promise<void> {
+  await ctx.storage.set(CANCEL_KEY, Date.now());
 }
