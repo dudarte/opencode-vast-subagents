@@ -21,9 +21,43 @@ Prerequisites on the machine:
 - `vastai` CLI on `PATH`, or at `$HOME/.local/bin/vastai` (`VASTAI` overrides).
 - `ssh` and `git`.
 - A vast.ai API key at `$HOME/.config/vastai/vast_api_key`.
-- A Hugging Face token at `$HOME/.config/flint/hf_token` (the weights are gated).
+- A Hugging Face token at `$HOME/.config/flint/hf_token`. This model repo is public, so a
+  read-only token is enough; the plugin requires the file regardless.
 - An SSH key pair; the public key is attached to the instance. Defaults to
   `$HOME/.ssh/id_ed25519`, override with `VAST_SSH_KEY` or the `sshKey` tool input.
+
+### Create the credential files
+
+Paste the value when prompted, then press **Ctrl-D**. The `cat`+`chmod` form keeps the
+secret out of shell history; `echo 'TOKEN' > file` does not.
+
+**bash / zsh**
+
+```bash
+mkdir -p ~/.config/vastai ~/.config/flint && chmod 700 ~/.config/vastai ~/.config/flint
+cat > ~/.config/vastai/vast_api_key && chmod 600 ~/.config/vastai/vast_api_key
+cat > ~/.config/flint/hf_token && chmod 600 ~/.config/flint/hf_token
+ssh-keygen -t ed25519 -C vast-subagent -f ~/.ssh/id_ed25519 -N ''
+```
+
+**fish**
+
+```fish
+mkdir -p ~/.config/vastai ~/.config/flint; and chmod 700 ~/.config/vastai ~/.config/flint
+cat > ~/.config/vastai/vast_api_key; and chmod 600 ~/.config/vastai/vast_api_key
+cat > ~/.config/flint/hf_token; and chmod 600 ~/.config/flint/hf_token
+ssh-keygen -t ed25519 -C vast-subagent -f ~/.ssh/id_ed25519 -N ''
+```
+
+Check they exist and are locked down, without printing the values:
+
+```bash
+test -s ~/.config/vastai/vast_api_key && test -s ~/.config/flint/hf_token \
+  && ls -l ~/.config/vastai/vast_api_key ~/.config/flint/hf_token
+```
+
+The plugin only ever reads these paths; it never puts the values in a prompt, a tool
+result or a log. If they live elsewhere, point `VAST_KEY_FILE` and `HF_TOKEN_FILE` at them.
 
 Remote work runs **detached** (`setsid nohup /workspace/bootstrap.sh`) and reports through
 `/workspace/.serving` / `/workspace/.failed`; `setup-model.sh` only polls. An SSH drop
@@ -36,11 +70,12 @@ existing `~/.config/opencode/skills/vast-llm` install).
 ## What it does
 
 - Registers five deterministic lifecycle tools:
-  - `vast_rent` — **starts** provisioning (create → ssh → build → download → serve) and
-    returns immediately with a job handle. Poll `vast_status`. It does not block, on
-    purpose: a 15–20 minute build inside a tool call gets the call aborted by timeouts,
-    and the aborted process takes its cleanup path with it — orphaning a billing
-    instance. Fire-and-forget plus a persisted phase is what makes that recoverable.
+  - `vast_rent` — **starts** provisioning (create → ssh → download → serve; the image
+    already contains llama-server) and returns immediately with a job handle. Poll
+    `vast_status`. It does not block, on purpose: a multi-minute provision inside a tool
+    call gets the call aborted by timeouts, and the aborted process takes its cleanup
+    path with it — orphaning a billing instance. Fire-and-forget plus a persisted phase
+    is what makes that recoverable.
   - `vast_status` — `{phase, instance_id, base_url, cost_per_hour, uptime_min, error}`.
   - `vast_pause` — stop instance, kill tunnel, remove provider.
   - `vast_resume` — start, wait SSH, relaunch llama-server + tunnel, re-register provider.
