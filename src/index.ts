@@ -73,7 +73,17 @@ export default Plugin.define({
         );
       }
 
-      if (busy(state) && !isStale(state)) {
+      // A failed or dead job must not silently start another instance: each attempt is
+      // billable, and the user asked to be told rather than retried.
+      if (state.phase === "failed" || isStale(state)) {
+        throw new Error(
+          `the last rent attempt did not succeed${state.error ? `: ${state.error}` : ""}. ` +
+            "Report this to the user and ask before retrying; do not rent again on your own. " +
+            "Use vast_pause then vast_delete to clear the state.",
+        );
+      }
+
+      if (busy(state)) {
         throw new Error(
           `flint endpoint is not ready (phase: ${state.phase}). ${WAIT_HINT}` +
             (state.instance_id ? ` Instance: ${state.instance_id}.` : ""),
