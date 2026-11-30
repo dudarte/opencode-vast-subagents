@@ -7,7 +7,7 @@ instance lifecycle driven by registered tools instead of shell commands.
 ## Install
 
 ```bash
-opencode2 plugin add git+https://github.com/dudarte/opencode-vast-subagents.git
+opencode plugin add git+https://github.com/dudarte/opencode-vast-subagents.git
 ```
 
 Then start a session, pick the **architect** agent, and ask for something that needs code.
