@@ -174,8 +174,17 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   # the full deadline there only burns time.
   RAW="$("$VASTAI" show instance "$INSTANCE_ID" --raw 2>/dev/null || true)"
   ACTUAL="$(printf '%s' "$RAW" | grep -oE '"actual_status"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed -e 's/.*"[[:space:]]*:[[:space:]]*"//' -e 's/"$//' || true)"
+  STATUS_MSG="$(printf '%s' "$RAW" | sed -n 's/.*"status_msg"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
   SSH_HOST="$(printf '%s' "$RAW" | grep -oE '"ssh_host"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed -e 's/.*:[[:space:]]*"//' -e 's/"$//' || true)"
   SSH_PORT="$(printf '%s' "$RAW" | grep -oE '"ssh_port"[[:space:]]*:[[:space:]]*[0-9]+' | head -n 1 | grep -oE '[0-9]+' || true)"
+
+  # A host whose registry mirror cannot pull the image stays in "loading" forever while
+  # its status line says [ERROR]. Waiting out the SSH deadline there is pure waste.
+  case "$STATUS_MSG" in
+    *"[ERROR]"*|*"not authorized"*|*"未获授权"*|*"pull access denied"*|*"manifest unknown"*|*"no such host"*)
+      die "instance ${INSTANCE_ID} cannot start: ${STATUS_MSG}"
+      ;;
+  esac
 
   case "$ACTUAL" in
     exited|stopped|failed|error)

@@ -115,3 +115,39 @@ export async function cancelToken(ctx: Plugin.Context): Promise<number> {
 export async function requestCancel(ctx: Plugin.Context): Promise<void> {
   await ctx.storage.set(CANCEL_KEY, Date.now());
 }
+
+/**
+ * Machines that produced an unusable instance (image pull rejected, container exited).
+ * Persisted because the heuristic that picks offers is price-first: without memory it
+ * picks the same broken host every time, which is exactly what happened with machine
+ * 156628 — cheapest RTX PRO 5000 on the account, unable to pull ghcr.io images.
+ */
+export const BAD_HOSTS_KEY = "vast.subagents.badhosts";
+
+export type BadHosts = Record<string, { reason: string; at: number }>;
+
+export async function getBadHosts(ctx: Plugin.Context): Promise<BadHosts> {
+  const v = await ctx.storage.get(BAD_HOSTS_KEY);
+  return v && typeof v === "object" ? (v as BadHosts) : {};
+}
+
+export async function markBadHost(
+  ctx: Plugin.Context,
+  machineId: string,
+  reason: string,
+): Promise<void> {
+  const all = await getBadHosts(ctx);
+  all[machineId] = { reason: reason.slice(0, 240), at: Date.now() };
+  await ctx.storage.set(BAD_HOSTS_KEY, all);
+}
+
+export async function clearBadHost(ctx: Plugin.Context, machineId: string): Promise<void> {
+  const all = await getBadHosts(ctx);
+  if (!(machineId in all)) return;
+  delete all[machineId];
+  await ctx.storage.set(BAD_HOSTS_KEY, all);
+}
+
+export async function clearBadHosts(ctx: Plugin.Context): Promise<void> {
+  await ctx.storage.remove(BAD_HOSTS_KEY);
+}

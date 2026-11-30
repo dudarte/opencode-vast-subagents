@@ -35,6 +35,10 @@ export type Offer = {
   inetDown: number;
   diskBw: number;
   reliability: number;
+  /** Physical host. Two offers on one machine fail together, so only one is tried. */
+  machineId?: string;
+  /** e.g. "China, CN". Visible here even though the agent cannot see it. */
+  geolocation?: string;
 };
 
 export class ProvisionError extends Error {}
@@ -63,6 +67,10 @@ export async function pickOffers(filter: {
   minInetDown?: number;
   minDiskBw?: number;
   limit?: number;
+  /** Machines that already failed; a host that cannot pull the image will never work. */
+  excludeMachines?: string[];
+  /** Optional region filter, e.g. /China/i. */
+  excludeGeo?: RegExp;
 }): Promise<Offer[]> {
   const res = await vast([
     "search",
@@ -85,6 +93,8 @@ export async function pickOffers(filter: {
   const minRel = filter.minReliability ?? 0.95;
   const minDown = filter.minInetDown ?? 1000;
   const minDisk = filter.minDiskBw ?? 1000;
+  const excluded = new Set(filter.excludeMachines ?? []);
+  const seenMachines = new Set<string>();
 
   return rows
     .map((row) => {
@@ -95,6 +105,8 @@ export async function pickOffers(filter: {
         inetDown: num(row.inet_down, 0),
         diskBw: num(row.disk_bw, 0),
         reliability: rawRel > 1 ? rawRel / 100 : rawRel,
+        machineId: row.machine_id !== undefined ? String(row.machine_id) : undefined,
+        geolocation: row.geolocation ? String(row.geolocation) : undefined,
       };
     })
     .filter(
@@ -105,7 +117,17 @@ export async function pickOffers(filter: {
         o.inetDown >= minDown &&
         o.diskBw >= minDisk,
     )
+    .filter((o) => !(o.machineId && excluded.has(o.machineId)))
+    .filter((o) => !(filter.excludeGeo && o.geolocation && filter.excludeGeo.test(o.geolocation)))
     .sort((a, b) => a.price - b.price)
+    .filter((o) => {
+      // One offer per physical machine: a host that rejects the image at pull time
+      // rejects every offer it lists, so trying its second offer only burns a boot.
+      const key = o.machineId ?? o.id;
+      if (seenMachines.has(key)) return false;
+      seenMachines.add(key);
+      return true;
+    })
     .slice(0, filter.limit ?? 5);
 }
 

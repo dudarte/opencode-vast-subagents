@@ -9,6 +9,10 @@ import {
   getState,
   isStale,
   cancelToken,
+  clearBadHost,
+  clearBadHosts,
+  getBadHosts,
+  markBadHost,
   patchState,
   persistState,
   requestCancel,
@@ -342,9 +346,19 @@ export async function runRent(opts: RentOptions = {}): Promise<Record<string, un
     }
   }
 
+  // Hosts that already failed are skipped: the picker is price-first, so without this
+  // it returns the same broken machine on every rent.
+  const badHosts = await getBadHosts(ctx);
+  const geoFilter = (process.env.VAST_EXCLUDE_GEOLOCATION ?? "").trim();
+
   const candidates: Offer[] = opts.offerId
     ? [{ id: opts.offerId, price: 0, inetDown: 0, diskBw: 0, reliability: 1 }]
-    : await pickOffers({ gpuName: opts.gpuName ?? flavour.gpuName, limit: 3 });
+    : await pickOffers({
+        gpuName: opts.gpuName ?? flavour.gpuName,
+        limit: 3,
+        excludeMachines: Object.keys(badHosts),
+        excludeGeo: geoFilter ? new RegExp(geoFilter, "i") : undefined,
+      });
 
   if (candidates.length === 0) {
     throw new Error(
@@ -377,7 +391,12 @@ export async function runRent(opts: RentOptions = {}): Promise<Record<string, un
 
   return {
     status: "provisioning",
-    offers: candidates.map((c) => c.id),
+    offers: candidates.map((c) => ({
+      id: c.id,
+      machine: c.machineId ?? null,
+      geo: c.geolocation ?? null,
+      usd_per_hour: Number.isFinite(c.price) ? Number(c.price.toFixed(3)) : null,
+    })),
     note:
       "provisioning runs in the background: boot, ~23 GB download, load. " +
       "Expect 3-6 min on the prebuilt image (15-20 min if it has to compile). Poll vast_status.",
@@ -487,6 +506,7 @@ async function provisionJob(
         throw new Error("llama-server did not answer through the tunnel");
       }
 
+      if (offer.machineId) await clearBadHost(ctx, offer.machineId);
       await patchState(ctx, {
         phase: "running",
         base_url: DEFAULT_BASE_URL,
@@ -505,7 +525,8 @@ async function provisionJob(
       if (id) await destroyInstance(id);
 
       const msg = redact(err instanceof Error ? err.message : String(err));
-      failures.push(`${offer.id}: ${msg}`);
+      failures.push(`${offer.id}${offer.machineId ? ` (machine ${offer.machineId})` : ""}: ${msg}`);
+      if (offer.machineId) await markBadHost(ctx, offer.machineId, msg);
       await patchState(ctx, {
         phase: "provisioning",
         instance_id: null,
@@ -624,6 +645,7 @@ export async function runDelete(): Promise<Record<string, unknown>> {
   }
   if (state.instance_id) await destroyInstance(state.instance_id);
   await disableProvider();
+  await clearBadHosts(ctx);
   await clearState(ctx);
   return { phase: "absent", instance_id: state.instance_id };
 }
