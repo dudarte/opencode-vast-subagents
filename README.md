@@ -23,8 +23,10 @@ Prerequisites on the machine:
 - A vast.ai API key at `$HOME/.config/vastai/vast_api_key`.
 - A Hugging Face token at `$HOME/.config/flint/hf_token`. This model repo is public, so a
   read-only token is enough; the plugin requires the file regardless.
-- An SSH key pair; the public key is attached to the instance. Defaults to
-  `$HOME/.ssh/id_ed25519`, override with `VAST_SSH_KEY` or the `sshKey` tool input.
+- An SSH key pair; the public key is attached to the instance. Defaults to the dedicated
+  `$HOME/.ssh/vast_ed25519`, then falls back to `$HOME/.ssh/id_ed25519`. Override with
+  `VAST_SSH_KEY` or the `sshKey` tool input. A passphrase-less key is required
+  (`BatchMode=yes`).
 
 ### Create the credential files
 
@@ -47,7 +49,7 @@ printf '%s' "$HF" > ~/.config/flint/hf_token && chmod 600 ~/.config/flint/hf_tok
 echo "  saved $(wc -c < ~/.config/flint/hf_token) bytes -> ~/.config/flint/hf_token"
 unset HF
 
-ssh-keygen -t ed25519 -C vast-subagent -f ~/.ssh/id_ed25519 -N ''
+ssh-keygen -t ed25519 -C vast-subagent -f ~/.ssh/vast_ed25519 -N ''
 ```
 
 **fish**
@@ -65,7 +67,7 @@ printf '%s' "$HF" > ~/.config/flint/hf_token; and chmod 600 ~/.config/flint/hf_t
 echo "  saved "(wc -c < ~/.config/flint/hf_token)" bytes -> ~/.config/flint/hf_token"
 set -e HF
 
-ssh-keygen -t ed25519 -C vast-subagent -f ~/.ssh/id_ed25519 -N ''
+ssh-keygen -t ed25519 -C vast-subagent -f ~/.ssh/vast_ed25519 -N ''
 ```
 
 Then confirm both are accepted, without printing either value:
@@ -244,9 +246,13 @@ use `vast_pause` then resume, or delete and rent again.
 
 ### SSH key
 
-`vast_rent` takes an `sshKey` input. When omitted it uses `$VAST_SSH_KEY`, then
-`$HOME/.ssh/id_ed25519`. If your key lives elsewhere, pass it explicitly — the agent
-cannot guess.
+`vast_rent` takes an `sshKey` input. When omitted it resolves, in order: `$VAST_SSH_KEY`,
+`$HOME/.ssh/vast_ed25519`, then `$HOME/.ssh/id_ed25519`. A dedicated name keeps the
+plugin from reusing your general-purpose key, and it is never generated for you: if none
+of those exist the tool fails with the exact paths it tried.
+
+If your key lives elsewhere, pass it explicitly or set `VAST_SSH_KEY` — the agent cannot
+guess, and it must never read or print the private key.
 
 ## Why provisioning is a background job
 

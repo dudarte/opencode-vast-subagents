@@ -11,7 +11,9 @@
 set -euo pipefail
 
 STATE_FILE="${STATE_FILE:-$HOME/.config/opencode/skills/vast-llm/.state}"
-SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_ed25519}"
+SSH_KEY="${SSH_KEY:-$HOME/.ssh/vast_ed25519}"
+# Dedicated key first; fall back to a pre-existing default key.
+[ -f "$SSH_KEY" ] || { [ -f "$HOME/.ssh/id_ed25519" ] && SSH_KEY="$HOME/.ssh/id_ed25519"; }
 HF_SECRET_FILE="${HF_SECRET_FILE:-$HOME/.config/flint/hf_token}"
 ARCH="${ARCH:-120}"
 PORT="${PORT:-8080}"

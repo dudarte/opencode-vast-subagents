@@ -5,7 +5,9 @@ set -euo pipefail
 VASTAI="${VASTAI:-$(command -v vastai 2>/dev/null || echo "$HOME/.local/bin/vastai")}"
 VAST_SECRET_FILE="${VAST_SECRET_FILE:-$HOME/.config/vastai/vast_api_key}"
 HF_SECRET_FILE="${HF_SECRET_FILE:-$HOME/.config/flint/hf_token}"
-SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_ed25519}"
+SSH_KEY="${SSH_KEY:-$HOME/.ssh/vast_ed25519}"
+# Dedicated key first; fall back to a pre-existing default key.
+[ -f "$SSH_KEY" ] || { [ -f "$HOME/.ssh/id_ed25519" ] && SSH_KEY="$HOME/.ssh/id_ed25519"; }
 
 die() { printf 'provision: %s\n' "$*" >&2; exit 2; }
 

@@ -25,6 +25,7 @@ import {
   type Offer,
 } from "./provision";
 import { startTunnel, stopTunnel, waitForModels, type Tunnel } from "./tunnel";
+import { existsSync } from "node:fs";
 import {
   DEFAULT_HF_TOKEN_FILE,
   DEFAULT_VAST_KEY_FILE,
@@ -142,6 +143,32 @@ async function waitForInstance(
   throw new Error(`instance ${id} did not reach running+ssh within ${timeoutMs}ms`);
 }
 
+/**
+ * Dedicated key first, so installing this plugin never means reusing (or clobbering)
+ * the user's general-purpose ~/.ssh/id_ed25519. The legacy name is still honoured for
+ * anyone already set up with it.
+ */
+const DEFAULT_SSH_KEY = `${process.env.HOME ?? "~"}/.ssh/vast_ed25519`;
+const LEGACY_SSH_KEY = `${process.env.HOME ?? "~"}/.ssh/id_ed25519`;
+
+function resolveSshKey(explicit?: string): string {
+  if (explicit) {
+    if (!existsSync(explicit)) throw new Error(`ssh key not found at ${explicit}`);
+    return explicit;
+  }
+  const fromEnv = process.env.VAST_SSH_KEY;
+  if (fromEnv) {
+    if (!existsSync(fromEnv)) throw new Error(`VAST_SSH_KEY points at a missing file: ${fromEnv}`);
+    return fromEnv;
+  }
+  if (existsSync(DEFAULT_SSH_KEY)) return DEFAULT_SSH_KEY;
+  if (existsSync(LEGACY_SSH_KEY)) return LEGACY_SSH_KEY;
+  throw new Error(
+    `no SSH key found; looked for ${DEFAULT_SSH_KEY} and ${LEGACY_SSH_KEY}. ` +
+      `Create one with: ssh-keygen -t ed25519 -C vast-subagent -f ${DEFAULT_SSH_KEY} -N ''`,
+  );
+}
+
 async function ensureSecrets(): Promise<void> {
   const missing: string[] = [];
   if (!(await secretPresent(DEFAULT_VAST_KEY_FILE))) missing.push("vast.ai key");
@@ -205,8 +232,7 @@ export async function runRent(opts: RentOptions = {}): Promise<Record<string, un
   await ensureSecrets();
 
   const flavour = PROFILES[opts.profile ?? "flint"];
-  const sshKey =
-    opts.sshKey ?? process.env.VAST_SSH_KEY ?? `${process.env.HOME ?? "~"}/.ssh/id_ed25519`;
+  const sshKey = resolveSshKey(opts.sshKey);
 
   const label = flavour.label;
 
@@ -519,8 +545,7 @@ export async function runResume(): Promise<Record<string, unknown>> {
   const state = getState();
   if (!state.instance_id) throw new Error("nothing to resume: no instance in state");
 
-  const sshKey =
-    process.env.VAST_SSH_KEY ?? `${process.env.HOME ?? "~"}/.ssh/id_ed25519`;
+  const sshKey = resolveSshKey();
   const flavour = PROFILES.flint;
   cancelled = false;
 

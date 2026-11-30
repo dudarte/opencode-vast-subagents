@@ -43,7 +43,9 @@ const ARCHITECT_SYSTEM = [
   "",
   "Rules",
   "- Manage the instance only through the vast_* tools: no shell, ssh or vastai commands.",
-  "- Never read, print or copy credential files.",
+  "- Never read, print or copy credential files, and never read or print the SSH private",
+  "  key. If vast_rent reports that no SSH key was found, relay the paths it looked for and",
+  "  stop; do not generate a key.",
 ].join("\n");
 
 export function registerVastAgents(ctx: Plugin.Context): Promise<Registration> {
