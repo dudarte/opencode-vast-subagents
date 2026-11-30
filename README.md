@@ -25,6 +25,10 @@ Prerequisites on the machine:
 - An SSH key pair; the public key is attached to the instance. Defaults to
   `$HOME/.ssh/id_ed25519`, override with `VAST_SSH_KEY` or the `sshKey` tool input.
 
+Remote work runs **detached** (`setsid nohup /workspace/bootstrap.sh`) and reports through
+`/workspace/.serving` / `/workspace/.failed`; `setup-model.sh` only polls. An SSH drop
+therefore loses nothing — the download resumes from its `.part` file.
+
 The two provisioning scripts ship in `scripts/`, so nothing else has to be installed.
 `VAST_SCRIPTS_DIR` points the plugin at a different copy if you keep one (for example an
 existing `~/.config/opencode/skills/vast-llm` install).
@@ -177,19 +181,36 @@ cannot guess.
 
 ## Why provisioning is a background job
 
-Measured on a 1× RTX PRO 5000 with 24 cores and a 1 Gbps uplink, nothing cached:
+The plugin runs the prebuilt image `ghcr.io/ggml-org/llama.cpp:server-cuda`, which ships
+`/app/llama-server` built with real `sm_120a` SASS. There is no compile.
 
-| stage | time |
+| stage | prebuilt image | base image (fallback) |
+|---|---|---|
+| create → sshd answers | 60–240 s | 60–240 s |
+| llama.cpp build | **none** | ~10 min |
+| GGUF download (22.9 GB) | 1–4 min | 1–4 min |
+| load into VRAM, bind `:8080` | 30–120 s | 30–120 s |
+| **total** | **3–6 min** | 15–20 min |
+
+Measured end to end on an RTX PRO 5000 (offer `52840369`, machine `152065`):
+
+| milestone | time |
 |---|---|
-| create → sshd answers | 60–240 s |
-| llama.cpp build (`-DGGML_CUDA=ON`, arch 120) | ~10 min |
-| `hf download` of the 22.9 GB GGUF | 2–6 min (parallel with build) |
-| load 23 GB into VRAM, bind `:8080` | 30–120 s |
+| create → SSH answers | ~70 s |
+| GGUF download, 22.9 GB | 4 min 30 s (~85 MB/s mean) |
+| rename + load into VRAM + bind `:8080` | 15 s |
+| **create → `running`** | **~5 min** |
 
-That is 15–20 minutes for a cold instance, every time. The first version awaited it inside
-the tool call; the harness aborted the call around the ten-minute mark, which killed the
-cleanup path and left a billing instance behind. Backgrounding the job is what fixes that,
-not a longer timeout.
+Served model: `n_ctx 262144`, `n_params 39,785,323,896`, `ftype NVFP4`, 47.8 GiB card.
+Generation measured at **204.6 tok/s**; tool calls return proper `tool_calls` with
+`finish_reason: "tool_calls"`.
+
+If the image ever lacks `/app/llama-server`, `setup-model.sh` falls back to cloning and
+compiling llama.cpp, so a run never depends on the registry being available.
+
+Either way, the first version of this plugin awaited provisioning inside the tool call. The
+harness aborted the call around the ten-minute mark, which killed the cleanup path and left
+a billing instance behind. Backgrounding the job is what fixes that, not a longer timeout.
 
 ## Uninstall
 

@@ -18,6 +18,7 @@ usage() {
   printf '  --disk       requested disk GB\n'
   printf '  --label      instance label\n'
   printf '  --ctx        context window (default 262144)\n'
+  printf '  --image      docker image (default vastai/base-image:cuda-13.4.2-auto)\n'
   printf '  --yes        create the billable instance; required before anything is created\n'
 }
 
@@ -29,6 +30,7 @@ DISK=""
 LABEL=""
 CTX=""
 WAIT_SEC=""
+IMAGE=""
 YES=0
 
 while [ "$#" -gt 0 ]; do
@@ -73,6 +75,11 @@ while [ "$#" -gt 0 ]; do
       WAIT_SEC="$2"
       shift 2
       ;;
+    --image)
+      [ "$#" -ge 2 ] || die "missing value for --image"
+      IMAGE="$2"
+      shift 2
+      ;;
     --yes)
       YES=1
       shift
@@ -95,12 +102,13 @@ if [ -n "$OFFER_ID" ] && [ -n "$GPU_NAME" ]; then
 fi
 CTX="${CTX:-262144}"
 WAIT_SEC="${WAIT_SEC:-240}"
+IMAGE="${IMAGE:-vastai/base-image:cuda-13.4.2-auto}"
 case "$WAIT_SEC" in ''|*[!0-9]*) die "--wait-sec must be numeric" ;; esac
 
 print_plan() {
   printf 'Plan:\n'
   printf '  1. Find a GPU offer (reliability R > 95, lowest dph+, RAM >= 48 GB, disk >= 400 GB available).\n'
-  printf '  2. Create the instance on vastai/base-image:cuda-13.4.2-auto with --disk %s.\n' "$DISK"
+  printf '  2. Create the instance on %s with --disk %s.\n' "$IMAGE" "$DISK"
   printf '  3. Authorise SSH with vastai attach ssh.\n'
   printf '  4. Prepare the box: mkdir /workspace, pip install huggingface_hub, clone llama.cpp, cmake build.\n'
   printf '  5. Download weights with hf download.\n'
@@ -126,7 +134,7 @@ STATE_FILE="${STATE_FILE:-$HOME/.config/opencode/skills/vast-llm/.state}"
 rm -f "$STATE_FILE"
 
 CREATE_OUTPUT="$("$VASTAI" create instance "$OFFER_ID" \
-  --image vastai/base-image:cuda-13.4.2-auto \
+  --image "$IMAGE" \
   --disk "$DISK" \
   --ssh --direct \
   --label "$LABEL" \

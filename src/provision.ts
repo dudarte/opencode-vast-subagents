@@ -116,6 +116,8 @@ export async function provisionInstance(opts: {
   diskGb: string;
   label: string;
   sshKey: string;
+  /** Docker image. Prebuilt llama.cpp images skip the compile in setup-model.sh. */
+  image: string;
   waitSec?: number;
 }): Promise<SpawnResult> {
   // A previous attempt leaves INSTANCE_ID in this file. Callers poll it while the
@@ -129,6 +131,8 @@ export async function provisionInstance(opts: {
       "--yes",
       "--offer-id",
       opts.offerId,
+      "--image",
+      opts.image,
       "--disk",
       opts.diskGb,
       "--label",

@@ -39,7 +39,15 @@ type Flavour = "flint";
 
 const PROFILES: Record<
   Flavour,
-  { gpuName: string; modelRepo: string; ggufFile: string; modelDir: string; ctx: string }
+  {
+    gpuName: string;
+    modelRepo: string;
+    ggufFile: string;
+    modelDir: string;
+    ctx: string;
+    /** Prebuilt /app/llama-server: cold start is boot + download + load, no compile. */
+    image: string;
+  }
 > = {
   flint: {
     gpuName: "RTX_PRO_5000",
@@ -47,6 +55,7 @@ const PROFILES: Record<
     ggufFile: "flint-nvfp4.gguf",
     modelDir: "/workspace/flint-nvfp4-gguf",
     ctx: "262144",
+    image: "ghcr.io/ggml-org/llama.cpp:server-cuda",
   },
 };
 
@@ -205,7 +214,9 @@ export async function runRent(opts: RentOptions = {}): Promise<Record<string, un
   return {
     status: "provisioning",
     offers: candidates.map((c) => c.id),
-    note: "build + download take 15-20 min; poll vast_status",
+    note:
+      "provisioning runs in the background: boot, ~23 GB download, load. " +
+      "Expect 3-6 min on the prebuilt image (15-20 min if it has to compile). Poll vast_status.",
   };
 }
 
@@ -247,6 +258,7 @@ async function provisionJob(
         diskGb: o.diskGb,
         label: "flint-subagent",
         sshKey: o.sshKey,
+        image: o.flavour.image,
         waitSec: Number(process.env.VAST_WAIT_SEC ?? 240),
       });
       let seen = false;
@@ -460,7 +472,7 @@ function json(value: unknown): { content: string } {
 export const vastRentTool: ToolInfo = {
   name: "vast_rent",
   description:
-    "Start provisioning a vast.ai GPU: create instance, build llama.cpp, download weights, serve, open tunnel, register the flint provider. Returns immediately with a job handle — poll vast_status. Idempotent: returns already_running when the endpoint is live, in_progress when a job is running.",
+    "Start provisioning a vast.ai GPU: create an instance from the prebuilt llama.cpp image, download weights, serve, open tunnel, register the flint provider. Compiles llama.cpp only if the image has no server binary. Returns immediately with a job handle — poll vast_status. Idempotent: returns already_running when the endpoint is live, in_progress when a job is running.",
   input: {
     type: "object",
     properties: {
