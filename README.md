@@ -150,6 +150,21 @@ The `execute.before` hook backs this up: delegating to `coder` while the endpoin
 `building` is refused with an actionable message rather than launching a subagent against
 a model that is not registered yet.
 
+### Reuse before renting
+
+`vast_rent` refuses to create a second instance when one already belongs to the profile:
+
+| state | result |
+|---|---|
+| paused instance, label matches | `resume_required` — call `vast_resume`; its disk already holds the weights |
+| paused instance, label differs | `label_mismatch` — reported, never rented over, never deleted automatically |
+| state lost, instance running with our label | **adopted**: tunnel reopened, provider re-registered, `adopted_running` |
+| state lost, instance stopped with our label | `resume_required` |
+| nothing of ours | picks offers and provisions |
+
+The label is the ownership marker (`flint-subagent`, from the profile). Without it, a
+server restart looked like "no instance" and the next rent paid for a duplicate.
+
 ### Cancellation
 
 `vast_pause` and `vast_delete` write a timestamp to plugin storage. The provisioning job

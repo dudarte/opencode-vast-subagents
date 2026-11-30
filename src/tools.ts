@@ -47,6 +47,8 @@ const PROFILES: Record<
     ctx: string;
     /** Prebuilt /app/llama-server: cold start is boot + download + load, no compile. */
     image: string;
+    /** Instance label. Also how an orphan or paused instance is recognised as ours. */
+    label: string;
   }
 > = {
   flint: {
@@ -56,6 +58,7 @@ const PROFILES: Record<
     modelDir: "/workspace/flint-nvfp4-gguf",
     ctx: "262144",
     image: "ghcr.io/ggml-org/llama.cpp:server-cuda",
+    label: "flint-subagent",
   },
 };
 
@@ -78,6 +81,7 @@ function parseInstance(raw: string): {
   host?: string;
   port?: string;
   dph?: number;
+  label?: string;
 } {
   try {
     const d = JSON.parse(raw) as Record<string, unknown>;
@@ -86,6 +90,7 @@ function parseInstance(raw: string): {
       host: d.ssh_host ? String(d.ssh_host) : undefined,
       port: d.ssh_port ? String(d.ssh_port) : undefined,
       dph: d.dph_total !== undefined ? Number(d.dph_total) : undefined,
+      label: d.label ? String(d.label) : undefined,
     };
   } catch {
     return {};
@@ -95,6 +100,31 @@ function parseInstance(raw: string): {
 async function instanceInfo(id: string) {
   const res = await vast(["show", "instance", id, "--raw"]);
   return res.code === 0 ? parseInstance(res.stdout) : {};
+}
+
+type LiveInstance = {
+  id: string;
+  label?: string;
+  status?: string;
+  host?: string;
+  port?: string;
+  dph?: number;
+};
+
+/** All instances on the account, parsed. Empty on any failure: adoption is best-effort. */
+async function listInstances(): Promise<LiveInstance[]> {
+  const res = await vast(["show", "instances", "--raw"]);
+  if (res.code !== 0) return [];
+  try {
+    const rows = JSON.parse(res.stdout) as Record<string, unknown>[];
+    if (!Array.isArray(rows)) return [];
+    return rows.map((row) => {
+      const parsed = parseInstance(JSON.stringify(row));
+      return { id: String(row.id ?? ""), ...parsed };
+    });
+  } catch {
+    return [];
+  }
 }
 
 async function waitForInstance(
@@ -178,6 +208,86 @@ export async function runRent(opts: RentOptions = {}): Promise<Record<string, un
   const sshKey =
     opts.sshKey ?? process.env.VAST_SSH_KEY ?? `${process.env.HOME ?? "~"}/.ssh/id_ed25519`;
 
+  const label = flavour.label;
+
+  // Reuse before renting. A paused instance already holds the 23 GB of weights on disk,
+  // so resuming is ~2 minutes against a full cold start.
+  if (state.phase === "paused" && state.instance_id) {
+    const live = await instanceInfo(state.instance_id);
+    if (live.label === label) {
+      return {
+        status: "resume_required",
+        phase: "paused",
+        instance_id: state.instance_id,
+        labels: label,
+        note: `a paused ${label} instance already exists; call vast_resume instead of renting a new one`,
+      };
+    }
+    return {
+      status: "label_mismatch",
+      instance_id: state.instance_id,
+      found_label: live.label ?? null,
+      expected_label: label,
+      note: `the saved instance does not carry the ${label} label; refusing to rent while it exists. Inspect it with vast_status, then vast_delete.`,
+    };
+  }
+
+  // State can be lost across a server restart. If an instance carrying our label is
+  // still alive, adopt it rather than paying for a second one.
+  if (state.phase === "absent" || state.phase === "failed") {
+    const mine = (await listInstances()).find((i) => i.id !== "" && i.label === label);
+    if (mine) {
+      if (mine.status === "running" && mine.host && mine.port) {
+        await patchState(ctx, {
+          ...absentState,
+          phase: "serving",
+          instance_id: mine.id,
+          ssh_host: mine.host,
+          ssh_port: mine.port,
+          cost_per_hour: mine.dph ?? null,
+        });
+        if (tunnel) {
+          stopTunnel(tunnel);
+          tunnel = undefined;
+        }
+        tunnel = startTunnel({ host: mine.host, port: mine.port, key: sshKey });
+        if (await waitForModels(8080, 60_000)) {
+          await patchState(ctx, { phase: "running", started_at: Date.now(), error: null });
+          await enableProvider();
+          return {
+            status: "adopted_running",
+            instance_id: mine.id,
+            base_url: DEFAULT_BASE_URL,
+            note: "adopted an existing instance with the same label instead of renting a new one",
+          };
+        }
+        await patchState(ctx, {
+          phase: "paused",
+          error: "existing instance is running but its server did not answer",
+        });
+        return {
+          status: "resume_required",
+          instance_id: mine.id,
+          note: "adopted the instance but llama-server is not answering; call vast_resume to relaunch it",
+        };
+      }
+
+      await patchState(ctx, {
+        ...absentState,
+        phase: "paused",
+        instance_id: mine.id,
+        ssh_host: mine.host ?? null,
+        ssh_port: mine.port ?? null,
+        cost_per_hour: mine.dph ?? null,
+      });
+      return {
+        status: "resume_required",
+        instance_id: mine.id,
+        note: `found an existing ${label} instance in status "${mine.status ?? "unknown"}"; call vast_resume instead of renting`,
+      };
+    }
+  }
+
   const candidates: Offer[] = opts.offerId
     ? [{ id: opts.offerId, price: 0, inetDown: 0, diskBw: 0, reliability: 1 }]
     : await pickOffers({ gpuName: opts.gpuName ?? flavour.gpuName, limit: 3 });
@@ -256,7 +366,7 @@ async function provisionJob(
       const provisioning = provisionInstance({
         offerId: offer.id,
         diskGb: o.diskGb,
-        label: "flint-subagent",
+        label: o.flavour.label,
         sshKey: o.sshKey,
         image: o.flavour.image,
         waitSec: Number(process.env.VAST_WAIT_SEC ?? 240),
@@ -472,7 +582,7 @@ function json(value: unknown): { content: string } {
 export const vastRentTool: ToolInfo = {
   name: "vast_rent",
   description:
-    "Start provisioning a vast.ai GPU: create an instance from the prebuilt llama.cpp image, download weights, serve, open tunnel, register the flint provider. Compiles llama.cpp only if the image has no server binary. Returns immediately with a job handle — poll vast_status. Idempotent: returns already_running when the endpoint is live, in_progress when a job is running.",
+    "Start provisioning a vast.ai GPU: create an instance from the prebuilt llama.cpp image, download weights, serve, open tunnel, register the flint provider. Compiles llama.cpp only if the image has no server binary. Returns immediately with a job handle — poll vast_status. Idempotent and refuses to double-spend: returns already_running when the endpoint is live, in_progress when a job is running, resume_required when a paused instance with the profile label exists, and label_mismatch when the saved instance carries another label. It never rents while a matching instance exists.",
   input: {
     type: "object",
     properties: {
